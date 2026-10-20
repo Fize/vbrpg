@@ -54,8 +54,11 @@ export function createPlatformRequestContext(
     store,
     config,
     limiters: {
-      loginByIp: createRateLimiter({ limit: 10, windowMs: 60_000 }),
-      loginByAccount: createRateLimiter({ limit: 5, windowMs: 60_000 }),
+      loginByIp: createRateLimiter({ limit: config.loginIpLimitPerMinute, windowMs: 60_000 }),
+      loginByAccount: createRateLimiter({
+        limit: config.loginAccountLimitPerMinute,
+        windowMs: 60_000,
+      }),
       connectionTestByAdmin: createRateLimiter({ limit: 5, windowMs: 60_000 }),
       connectionTestSlots: new Map(),
       // Starting a match can spend a paid model call, so the cap is per account, not per seat.

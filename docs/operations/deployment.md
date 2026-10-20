@@ -39,6 +39,8 @@ node apps/platform/dist/server/main.js     # HTTP + 控制台 + 对局推进，�
 | `MATCH_TURN_TIMEOUT_MS` | 否（默认 `600000`） | 真人席位占着一个回合多久之后开始征询托管 |
 | `MATCH_TAKEOVER_RESPONSE_MS` | 否（默认 `30000`） | 征询的应答窗口；无人应答即结束对局 |
 | `MATCH_VIEWER_FRESHNESS_MS` | 否（默认 `600000`） | 多久之内有人读过这一局才算「有观众」 |
+| `LOGIN_IP_LIMIT_PER_MINUTE` | 否（默认 `10`） | 同一来源每分钟登录次数上限（防爆破）；测试运行会调高 |
+| `LOGIN_ACCOUNT_LIMIT_PER_MINUTE` | 否（默认 `5`） | 同一账号每分钟登录次数上限 |
 | `DATABASE_POOL_MAX` | 否（默认 `10`） | 每个进程的 PostgreSQL 连接数上限（1–200）；容量见 §7 |
 
 启动时的硬约束：生产环境缺主密钥直接拒绝启动；`TRUSTED_WEB_ORIGINS` 在生产必须全部是 `https://`；

@@ -7,6 +7,9 @@ const configSchema = z.object({
   LOG_LEVEL: z.enum(["fatal", "error", "warn", "info", "debug", "trace"]).default("info"),
   DATABASE_URL: z.string().min(1).optional(),
   DATABASE_POOL_MAX: z.coerce.number().int().min(1).max(200).default(10),
+  /** Brute-force guards on the login route. Only a test run has a reason to change them. */
+  LOGIN_IP_LIMIT_PER_MINUTE: z.coerce.number().int().min(1).default(10),
+  LOGIN_ACCOUNT_LIMIT_PER_MINUTE: z.coerce.number().int().min(1).default(5),
   PLATFORM_CREDENTIAL_KEY: z.string().min(1).optional(),
   PLATFORM_CREDENTIAL_KEY_VERSION: z.coerce.number().int().positive().default(1),
   TRUSTED_WEB_ORIGINS: z.string().optional(),
@@ -19,6 +22,8 @@ export interface ApiConfig {
   databaseUrl?: string;
   /** Postgres connections per process; a read-heavy page needs more than the old fixed 10. */
   databasePoolMax: number;
+  loginIpLimitPerMinute: number;
+  loginAccountLimitPerMinute: number;
   credentialKey?: CredentialKey;
   trustedOrigins: string[];
   sessionCookieSecure: boolean;
@@ -66,6 +71,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ApiConfig {
     logLevel: parsed.LOG_LEVEL,
     ...(parsed.DATABASE_URL === undefined ? {} : { databaseUrl: parsed.DATABASE_URL }),
     databasePoolMax: parsed.DATABASE_POOL_MAX,
+    loginIpLimitPerMinute: parsed.LOGIN_IP_LIMIT_PER_MINUTE,
+    loginAccountLimitPerMinute: parsed.LOGIN_ACCOUNT_LIMIT_PER_MINUTE,
     ...(credentialKey === undefined ? {} : { credentialKey }),
     trustedOrigins: resolveTrustedOrigins(parsed),
     // Development stays usable over loopback HTTP; every other environment is https.

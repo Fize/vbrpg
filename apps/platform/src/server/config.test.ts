@@ -14,6 +14,9 @@ describe("api config", () => {
     expect(config.sessionCookieSecure).toBe(false);
     // Capacity tuning is per process; the old fixed 10 stays the default.
     expect(config.databasePoolMax).toBe(10);
+    // Brute-force guards keep their production defaults unless a test run says otherwise.
+    expect(config.loginIpLimitPerMinute).toBe(10);
+    expect(config.loginAccountLimitPerMinute).toBe(5);
   });
 
   it("takes the database pool size from the environment", () => {

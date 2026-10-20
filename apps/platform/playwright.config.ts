@@ -11,6 +11,9 @@ if (!databaseUrl || !credentialKey) {
 export default defineConfig({
   testDir: "./e2e",
   fullyParallel: false,
+  // One worker: the specs share one database and one lobby, so two files at once fight over the
+  // same rows and the same "坐下" button.
+  workers: 1,
   retries: 0,
   reporter: "list",
   use: {
@@ -33,6 +36,10 @@ export default defineConfig({
         TRUSTED_WEB_ORIGINS: `http://127.0.0.1:${webPort}`,
         PORT: String(apiPort),
         LOG_LEVEL: "error",
+        // Nine specs sign in as the same administrator inside a minute; the production limits are
+        // a brute-force guard, not something a test run is meant to exercise.
+        LOGIN_ACCOUNT_LIMIT_PER_MINUTE: "200",
+        LOGIN_IP_LIMIT_PER_MINUTE: "200",
       },
     },
     {

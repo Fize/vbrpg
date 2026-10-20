@@ -16,6 +16,13 @@ const CLOSE_UNAUTHORIZED = 4401;
 const CLOSE_ORIGIN_NOT_ALLOWED = 4403;
 
 /**
+ * Protocol-level keepalive. A proxy drops an idle socket (nginx defaults to 60s), and a socket that
+ * is dead but not closed leaves the page waiting; a ping every 25s keeps it open and notices the
+ * ones that are gone. Browsers answer ping frames on their own, so the page needs no code for this.
+ */
+const HEARTBEAT_MS = 25_000;
+
+/**
  * The live channel: one socket per tab, subscriptions per page.
  *
  * The upgrade carries the same session cookie HTTP uses, so identity is not re-invented here. What
@@ -42,6 +49,24 @@ export function registerLiveRoutes(
       const refuse = (code: number, reason: string): void => {
         socket.close(code, reason);
       };
+
+      let alive = true;
+      const heartbeat = setInterval(() => {
+        if (!alive) {
+          // No pong since the last ping: the peer is gone, whatever the socket thinks.
+          socket.terminate();
+          return;
+        }
+        alive = false;
+        try {
+          socket.ping();
+        } catch {
+          socket.terminate();
+        }
+      }, HEARTBEAT_MS);
+      socket.on("pong", () => {
+        alive = true;
+      });
 
       void (async () => {
         try {
@@ -107,8 +132,12 @@ export function registerLiveRoutes(
         if (connection !== null) hub.drop(connection.id);
         connection = null;
       };
-      socket.on("close", release);
-      socket.on("error", release);
+      const stop = (): void => {
+        clearInterval(heartbeat);
+        release();
+      };
+      socket.on("close", stop);
+      socket.on("error", stop);
     });
   });
 }
