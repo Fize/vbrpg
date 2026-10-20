@@ -1,0 +1,90 @@
+# 隐藏回合的可见性，与狼人杀作为第二个游戏
+
+两件事一件计划：狼人杀会暴露平台的一个漏洞——**等待点目前对所有读者公开**，而狼人杀的夜里只有夜角色
+被问，「谁在被问」本身就是身份。先把可见性补齐，再写游戏；反过来做必然返工。
+
+## Goal
+
+- 一个回合是否公开，由游戏的 `visibility` 决定，和普通变量同一套规则；不公开的回合，
+  `waiting.participantIds` 只发给规则允许看见的人。
+- 托管征询跟着这条规则走：**谁能看见这个回合，谁就被问、才能表态**（谁是卧底里是全场，狼人杀夜里
+  是狼 / 预言家 / 女巫各自的范围）。
+- 第二个游戏：狼人杀（10 人：3 狼 + 预言家 + 女巫 + 猎人 + 4 村民），用来证明 `GameModule` 真的
+  够用——而不是只有一个实现的自说自话。
+
+## 平台侧（先做）
+
+1. **`waiting` 进 visibility**：游戏可以声明 `waiting: "public" | { role: … } | { participant: … }`。
+   缺省（不声明）= 公开，谁是卧底的行为一模一样。
+2. **`read` 的投影**：看不见这个回合的读者，`waiting` 只保留 `{kind, stepId}`（阶段名是公开的：
+   「现在是夜晚」人人可见），`participantIds` 与 `actions` 返回空数组。看得见的人拿到完整等待点。
+3. **征询范围**：`seat_takeover_requests.audience` 从 `players|spectators` 扩成「这一步的可见范围」。
+   应答资格 = 能看见这个回合的人（席位持有者），观众只有在「没有真人」的兜底分支里才会被问。
+   页面上的征询条也只给能看见的人渲染。
+4. **推送同规则**：`match` 帧里的 `waiting` 用同一份投影，所以订阅者看到的和 HTTP 读到的完全一致。
+5. **按席位计时**（并行等待点需要）：同一回合里有多个席位被问时，各自的 10 分钟独立计时；
+   超时按上面的征询范围处理，一个接一个，不并发弹窗。
+
+## 游戏侧：狼人杀
+
+- 角色：`werewolf`×3、`seer`、`witch`、`hunter`、`villager`×4；`minSeats = maxSeats = 10`（先只做 10 人局）。
+- 回合：`night`（子步：狼刀 → 预言家验 → 女巫救/毒）→ `dayAnnounce`（公布死讯）→ `dayDiscuss`
+  （≤2 轮，一席一问）→ `dayVote`（一席一问）→ 结算 → `lastWords`（出局者）→ 可能的 `hunterShoot`
+  → 回到 `night`；满足胜负条件即 `over`。
+- 可见性：`night: { role: … }` 按子步变化；狼人互认用 `{ role: "werewolf" }`；预言家的验人结果、
+  女巫的两瓶药进 `privateState`；投票前的票型不公开，结算后公开。
+- 事件：`seatMessage`、`vote`、`nightKill`、`seerCheck`、`witchSave`、`witchPoison`、`hunterShoot`、
+  `lastWords`、`passTurn`（跳过/空过）。派生事件驱动死讯公布与猎人开枪。
+- 结算：`scores` 写清每人角色、存活回合、投票与技能使用；胜负按屠边/屠城规则取其一（先做屠边）。
+
+## 为什么要按这个顺序
+
+- 狼人杀是第二个实现，`GameModule` 的每个钩子（`visibility` / `setup` / `briefing` / `actions` /
+  `derived` 事件 / `scores`）都会被真正用到一次；现在只有一个实现时，「抽象够用」只是信念。
+- 它同时压测平台的三个假设：一条一问（要改成并行）、等待点公开（要改成受可见性约束）、
+  托管征询全场可见（要改成按范围）。
+
+## Tasks
+
+- [ ] `game/module.ts` + `projector.ts`：`waiting` 纳入可见性规则，新增按读者投影等待点的函数。
+- [ ] `match/service.ts`：`read` 用投影后的等待点；征询的 `audience` 按范围落库，`canDecide` 按范围算。
+- [ ] `ws/hub.ts`：帧里的 `waiting` 走同一投影（不另写一份）。
+- [ ] `match/service.ts`：并行等待点按席位计时（`sweepTurns` 逐个席位判定）。
+- [ ] 迁移 `0009_waiting_visibility`：只改 `seat_takeover_requests.audience` 的取值域与索引，不动历史行。
+- [ ] `games/werewolf.ts` + `werewolf.test.ts`：规则、可见性、派生事件、结算。
+- [ ] `games/index.ts`：注册第二款游戏；房间的席位区间按游戏声明走。
+- [ ] 界面：等待点为空时不说「等谁」；征询条只给范围内的人；角色表与夜间界面。
+- [ ] 测试：谁是卧底回归（行为不变）、狼人杀单测（夜里信息不泄露：断言非夜角色读不到 `participantIds`）、
+      集成（秘密回合的征询只有范围内的人能表态）、浏览器（一局狼人杀跑完）。
+- [ ] 文档：本文档记结果、路线图加 M10、`ws-protocol.md` 补一句等待点按可见性投影。
+
+## 素材：复用旧版
+
+旧版（只作参考的 `frontend/`）里有整套狼人杀美术，直接复用，不重画。逐文件清单：
+
+| 用途 | 旧路径（`frontend/src/assets/images/werewolf/`） | 大小 |
+| --- | --- | --- |
+| 坐席表背景（竖版） | `werewolf-virtical.jpeg` | 1.6 MB |
+| 坐席表背景（横版） | `werewolf-across.jpeg` | 1.6 MB |
+| 桌面背景 | `werewolf-backgroud.jpeg` | 87 KB |
+| 狼 1–3 | `roles/wolf1.jpeg`、`wolf2`、`wolf3` | 每张 77–86 KB |
+| 预言家 | `roles/prophet.jpeg` | 88 KB |
+| 女巫 | `roles/witch.jpeg` | 103 KB |
+| 猎人 | `roles/hunter.jpeg` | 115 KB |
+| 村民 1–4 | `roles/villager1.jpeg` … `villager4` | 每张 77–89 KB |
+
+落地方式：
+
+- 拷到 `apps/platform/src/browser/assets/werewolf/`，由组件 `import` 引用，Vite 负责指纹与产出；
+  **只有被 import 的文件才会进产物**，所以拷贝与接 import 必须同一件事做完，否则只是仓库里的死重量。
+- 一张图对应一个席位而不是一个角色：`werewolf` 有 3 张、`villager` 有 4 张，按席位序号取，
+  这样同一角色在桌上看起来也不是同一个人。
+- 图片只是「这个席位拿的是什么角色」的另一种画法，可见性和角色完全一致：只发给持有该角色的席位，
+  观众和别的席位看不到。
+- 两张 1.6 MB 的背景图占了整包八成体积。先原样用；如果首屏体积成为问题，再把它们重编码到
+  200 KB 量级（质量 80 / 长边 1600），这是纯优化，不影响任何规则。
+
+## 明确不做
+
+- 不做旧 Python 引擎的移植或兼容：只按规则重写（路线图 §9 的 greenfield 决定不变）。
+- 不做 12 人局、警长、自爆、守卫等扩展角色：先把 10 人屠边跑通。
