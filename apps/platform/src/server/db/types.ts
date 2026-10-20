@@ -99,6 +99,8 @@ export interface GameInstancesTable {
   ai_claim_worker: string | null;
   /** Last time somebody read this match; the only presence signal the platform keeps. */
   last_viewed_at: Date | null;
+  /** When the current waiting point began. Not `updated_at`: a platform write must not reset it. */
+  turn_started_at: Generated<Date>;
 }
 
 export interface SeatTakeoverRequestsTable {

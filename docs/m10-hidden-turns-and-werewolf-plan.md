@@ -37,6 +37,13 @@
   `lastWords`、`passTurn`（跳过/空过）。派生事件驱动死讯公布与猎人开枪。
 - 结算：`scores` 写清每人角色、存活回合、投票与技能使用；胜负按屠边/屠城规则取其一（先做屠边）。
 
+### 时钟的语义（已落地）
+
+`game_instances.turn_started_at` 是「当前等待点从什么时候开始」。`applyEvent` 在提交时比较
+改写前后的等待点标识（`stepId` + 排序后的 `participantIds`，或「没有等待点」），不同才写新时间。
+所以：托管把某个席位换成 AI、模型调用记一行、管理员暂停又恢复，都不会给还剩的席位续 10 分钟；
+而「描述轮到下一位」「讨论进入下一轮」「投票问下一个」都会。
+
 ## 为什么要按这个顺序
 
 - 狼人杀是第二个实现，`GameModule` 的每个钩子（`visibility` / `setup` / `briefing` / `actions` /
@@ -51,7 +58,9 @@
 - [x] `match/service.ts`：`read` 用投影后的等待点；`canDecide` 与 `decideTakeover` 都按「这个回合
   对谁可见」判定（公开回合仍是全场真人席位，隐藏回合只有被问到的席位）。
 - [ ] `ws/hub.ts`：帧里的 `waiting` 走同一投影（不另写一份）。
-- [ ] `match/service.ts`：并行等待点按席位计时（`sweepTurns` 逐个席位判定）。
+- [x] **回合时钟换成 `turn_started_at`**：只在等待点变化（stepId / 被问的席位集合 / 有无等待点）
+  时才前进；平台自己的写入（托管生效、模型调用、管理员改状态）不动它。`updated_at` 仍然表示
+  「这一行最后一次被写」，用于「没人在玩」的判定，两者语义分开。
 - [ ] 迁移 `0009_waiting_visibility`：只改 `seat_takeover_requests.audience` 的取值域与索引，不动历史行。
 - [ ] `games/werewolf.ts` + `werewolf.test.ts`：规则、可见性、派生事件、结算。
 - [ ] `games/index.ts`：注册第二款游戏；房间的席位区间按游戏声明走。

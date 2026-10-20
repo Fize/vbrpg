@@ -60,6 +60,8 @@ let generatedMatchId: string | null = null;
 let expiredMatchId: string | null = null;
 let takeoverMatchId: string | null = null;
 let unansweredMatchId: string | null = null;
+let clockMatchId: string | null = null;
+let clockMovedMatchId: string | null = null;
 let liveMatchId: string | null = null;
 let liveRoomId: string | null = null;
 let contendedMatchId: string | null = null;
@@ -745,7 +747,11 @@ try {
   // Nobody has touched it for an hour: the seat that was asked never answered.
   await db
     .updateTable("game_instances")
-    .set({ updated_at: new Date(Date.now() - 60 * 60 * 1000) })
+    // Both clocks: the turn clock decides "late seat", the row clock decides "nobody is playing".
+    .set({
+      updated_at: new Date(Date.now() - 60 * 60 * 1000),
+      turn_started_at: new Date(Date.now() - 60 * 60 * 1000),
+    })
     .where("id", "=", stale.instanceId)
     .execute();
   const swept = await matchService.sweepTurns({
@@ -795,7 +801,11 @@ try {
   takeoverMatchId = late.instanceId;
   await db
     .updateTable("game_instances")
-    .set({ updated_at: new Date(Date.now() - 60 * 60 * 1000) })
+    // Both clocks: the turn clock decides "late seat", the row clock decides "nobody is playing".
+    .set({
+      updated_at: new Date(Date.now() - 60 * 60 * 1000),
+      turn_started_at: new Date(Date.now() - 60 * 60 * 1000),
+    })
     .where("id", "=", late.instanceId)
     .execute();
   const askedAgain = await matchService.sweepTurns({
@@ -842,6 +852,87 @@ try {
     | undefined;
   assert.equal(handedState?.participants[0]?.control, "ai");
 
+  // ─── 回合时钟：只有等待点变化才前进，平台自己的写入不动它 ─────────────────────
+  const clockMatch = await matchService.create({
+    actor,
+    request: {
+      gameId: "undercover",
+      variables: { civilianWord: "咖啡", undercoverWord: "茶" },
+      seats: [
+        { key: "p1", control: "human" },
+        { key: "p2", control: "ai" },
+        { key: "p3", control: "ai" },
+        { key: "p4", control: "ai" },
+      ],
+    },
+  });
+  clockMatchId = clockMatch.instanceId;
+  const backdated = new Date(Date.now() - 60 * 60 * 1000);
+  await db
+    .updateTable("game_instances")
+    .set({ turn_started_at: backdated })
+    .where("id", "=", clockMatch.instanceId)
+    .execute();
+
+  // The whole takeover flow happens *inside* one waiting point: same seat asked, same clock.
+  await matchService.sweepTurns({ turnTimeoutMs: 60_000, responseMs: 30_000, viewerFreshnessMs: 60_000 });
+  const clockQuestion = (await matchService.read({ actor, instanceId: clockMatch.instanceId })).takeover;
+  await matchService.decideTakeover({
+    actor,
+    instanceId: clockMatch.instanceId,
+    requestId: clockQuestion?.requestId ?? "",
+    decision: "accept",
+  });
+  await db
+    .updateTable("seat_takeover_requests")
+    .set({ deadline_at: new Date(Date.now() - 1_000) })
+    .where("instance_id", "=", clockMatch.instanceId)
+    .execute();
+  const clockSweep = await matchService.sweepTurns({
+    turnTimeoutMs: 60_000,
+    responseMs: 30_000,
+    viewerFreshnessMs: 60_000,
+  });
+  assert.ok(clockSweep.takenOver.includes(clockMatch.instanceId));
+  const clockAfterTakeover = await getGameInstance(db, clockMatch.instanceId);
+  assert.equal(
+    clockAfterTakeover?.turn_started_at.getTime(),
+    backdated.getTime(),
+    "托管生效只换持有人，不算新回合：时钟不能前进",
+  );
+
+  // A real advance (the next seat in the describe order) does move the clock.
+  const movingClock = await matchService.create({
+    actor,
+    request: {
+      gameId: "undercover",
+      variables: { civilianWord: "咖啡", undercoverWord: "茶" },
+      seats: [
+        { key: "p1", control: "human" },
+        { key: "p2", control: "human", username: `integration-player-${suffix}` },
+        { key: "p3", control: "ai" },
+        { key: "p4", control: "ai" },
+      ],
+    },
+  });
+  clockMovedMatchId = movingClock.instanceId;
+  await db
+    .updateTable("game_instances")
+    .set({ turn_started_at: backdated })
+    .where("id", "=", movingClock.instanceId)
+    .execute();
+  await matchService.submit({
+    actor,
+    instanceId: movingClock.instanceId,
+    idempotencyKey: `clock-${randomUUID()}`,
+    request: { type: "seatMessage", participantKey: "p1", payload: { text: "时钟说一句话" } },
+  });
+  const moved = await getGameInstance(db, movingClock.instanceId);
+  assert.ok(
+    (moved?.turn_started_at.getTime() ?? 0) > backdated.getTime(),
+    "轮到下一个席位就是一个新回合：时钟前进",
+  );
+
   // Nobody answers within the window: the match ends and the question goes with it.
   const abandoned = await matchService.create({
     actor,
@@ -859,7 +950,11 @@ try {
   unansweredMatchId = abandoned.instanceId;
   await db
     .updateTable("game_instances")
-    .set({ updated_at: new Date(Date.now() - 60 * 60 * 1000) })
+    // Both clocks: the turn clock decides "late seat", the row clock decides "nobody is playing".
+    .set({
+      updated_at: new Date(Date.now() - 60 * 60 * 1000),
+      turn_started_at: new Date(Date.now() - 60 * 60 * 1000),
+    })
     .where("id", "=", abandoned.instanceId)
     .execute();
   await matchService.sweepTurns({
@@ -1474,6 +1569,8 @@ try {
     ...(takeoverMatchId === null ? [] : [takeoverMatchId]),
     ...(unansweredMatchId === null ? [] : [unansweredMatchId]),
     ...(liveMatchId === null ? [] : [liveMatchId]),
+    ...(clockMatchId === null ? [] : [clockMatchId]),
+    ...(clockMovedMatchId === null ? [] : [clockMovedMatchId]),
     ...(contendedMatchId === null ? [] : [contendedMatchId]),
   ];
   await db.deleteFrom("game_instances").where("id", "in", instanceIds).execute();

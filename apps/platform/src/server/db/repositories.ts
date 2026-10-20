@@ -111,6 +111,8 @@ export async function advanceGameInstance(
     instanceId: string;
     expectedSequence: number;
     state: GameState;
+    /** Set only when the waiting point moved; absent keeps the clock where it was. */
+    turnStartedAt?: Date;
   },
 ): Promise<boolean> {
   const result = await db
@@ -120,6 +122,7 @@ export async function advanceGameInstance(
       current_sequence: input.state.sequence,
       status: input.state.status,
       updated_at: new Date(),
+      ...(input.turnStartedAt === undefined ? {} : { turn_started_at: input.turnStartedAt }),
       ...(input.state.status === "completed" ? { completed_at: new Date() } : {}),
     })
     .where("id", "=", input.instanceId)
@@ -295,13 +298,13 @@ export async function findTurnTimeouts(
      and p.actor_user_id is not null
     where i.status in ('running', 'waiting')
       and i.state_json -> 'waiting' -> 'participantIds' ? p.id
-      and i.updated_at < ${input.cutoff}
+      and i.turn_started_at < ${input.cutoff}
       and not exists (
         select 1 from seat_takeover_requests r
         where r.instance_id = i.id and r.status in ('pending', 'accepted')
       )
     group by i.id
-    order by min(i.updated_at) asc
+    order by min(i.turn_started_at) asc
     limit ${input.limit}
   `.execute(db);
   return result.rows.map((row) => row.id);

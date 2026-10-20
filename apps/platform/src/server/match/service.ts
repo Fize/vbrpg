@@ -63,6 +63,17 @@ import type { JsonObject } from "../db/types.js";
 /** A game never produces more than this many derived events out of one submission. */
 const MAX_DERIVED_EVENTS = 32;
 
+/**
+ * Identity of the current waiting point. The clock rests while this is unchanged: a platform write
+ * (a takeover, a model call, an administrator's status change) must not hand the seats a fresh ten
+ * minutes, and only a different step, a different set of seats or no waiting point at all does.
+ */
+function waitingKey(state: GameState): string {
+  const waiting = state.waiting;
+  if (waiting === null) return "none";
+  return `${waiting.stepId}|${[...waiting.participantIds].sort().join(",")}`;
+}
+
 /** Statuses a match accepts input in. Anything else is a lifecycle an administrator chose. */
 const ACTIVE_STATUSES: ReadonlyArray<GameState["status"]> = ["created", "running", "waiting"];
 
@@ -450,6 +461,7 @@ export function createMatchService(options: {
       instanceId: input.instanceId,
       expectedSequence: input.state.sequence,
       state,
+      ...(waitingKey(input.state) === waitingKey(state) ? {} : { turnStartedAt: new Date() }),
     });
     if (!advanced) {
       throw new AppError(409, "SEQUENCE_CONFLICT", "Another write advanced this match first");
@@ -1029,7 +1041,7 @@ export function createMatchService(options: {
           const instance = await lockGameInstance(transaction, instanceId);
           // Somebody may have moved it since the scan; a match that moved is not late.
           if (!instance || !ACTIVE_STATUSES.includes(instance.status)) return "none";
-          if (instance.updated_at.getTime() > turnCutoff.getTime()) return "none";
+          if (instance.turn_started_at.getTime() > turnCutoff.getTime()) return "none";
           return openSeatQuestion(transaction, { instanceId, now, responseMs, viewerFreshnessMs });
         });
         if (outcome === "asked") asked.push(instanceId);
