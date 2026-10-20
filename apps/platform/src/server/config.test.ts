@@ -12,6 +12,13 @@ describe("api config", () => {
     expect(config.databaseUrl).toBe("postgres://localhost:5432/vbrpg");
     expect(config.trustedOrigins.length).toBeGreaterThan(0);
     expect(config.sessionCookieSecure).toBe(false);
+    // Capacity tuning is per process; the old fixed 10 stays the default.
+    expect(config.databasePoolMax).toBe(10);
+  });
+
+  it("takes the database pool size from the environment", () => {
+    expect(loadConfig({ NODE_ENV: "test", DATABASE_POOL_MAX: "40" }).databasePoolMax).toBe(40);
+    expect(() => loadConfig({ NODE_ENV: "test", DATABASE_POOL_MAX: "0" })).toThrow();
   });
 
   it("requires the master key and https origins in production", () => {

@@ -26,7 +26,8 @@
     "test:e2e": "playwright test",
     "check:model-call": "tsx scripts/model-call-check.ts",
     "rotate-credential-key": "tsx scripts/rotate-credential-key.ts",
-    "backup-restore-drill": "tsx scripts/backup-restore-drill.ts"
+    "backup-restore-drill": "tsx scripts/backup-restore-drill.ts",
+    "load:test": "tsx scripts/load-test.ts"
   },
   "dependencies": {
     "@element-plus/icons-vue": "^2.3.2",

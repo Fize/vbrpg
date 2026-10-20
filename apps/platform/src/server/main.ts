@@ -79,7 +79,10 @@ function registerStaticFiles(app: FastifyInstance, webRoot: string): void {
 
 async function startHttp(databaseUrl: string | undefined): Promise<void> {
   const config = loadConfig();
-  const db = databaseUrl === undefined ? undefined : createDb({ databaseUrl });
+  const db =
+    databaseUrl === undefined
+      ? undefined
+      : createDb({ databaseUrl, maxConnections: config.databasePoolMax });
   const app = buildApp({
     config,
     ...(db
@@ -128,8 +131,8 @@ async function startWorker(databaseUrl: string | undefined): Promise<void> {
   if (databaseUrl === undefined) {
     throw new Error("DATABASE_URL is required for the worker role");
   }
-  const db = createDb({ databaseUrl });
   const config = loadConfig();
+  const db = createDb({ databaseUrl, maxConnections: config.databasePoolMax });
   const registry = createBuiltInRegistry();
   const credentialKey = config.credentialKey;
   if (!credentialKey) {

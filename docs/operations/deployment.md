@@ -30,6 +30,8 @@ node apps/platform/dist/server/main.js --role=both     # 单进程（本地演�
 | `TRUSTED_WEB_ORIGINS` | 生产必需 | 逗号分隔的精确来源，仅这些来源可发 cookie 鉴权的写请求 |
 | `PORT` / `LOG_LEVEL` / `NODE_ENV` | 否 | 端口 / 日志级别 / 环境 |
 | `WORKER_ID` / `WORKER_POLL_INTERVAL_MS` | 否 | worker 标识与轮询间隔（默认 1000ms） |
+| `MATCH_IDLE_TIMEOUT_MS` | 否（默认 `1800000`） | 多久没有推进就把对局作废 |
+| `DATABASE_POOL_MAX` | 否（默认 `10`） | 每个进程的 PostgreSQL 连接数上限（1–200）；容量见 §7 |
 
 启动时的硬约束：生产环境缺主密钥直接拒绝启动；`TRUSTED_WEB_ORIGINS` 在生产必须全部是 `https://`；
 生产环境会话 cookie 带 `Secure`。开发环境允许回环 HTTP，便于本地跑。
@@ -102,8 +104,31 @@ DATABASE_URL=… pnpm migrate:down -- --steps=1
 - **审计**：`audit_logs` 记录账号、供应商目录与对局运维（暂停/恢复/取消）的操作，只记标识与结果，
   不记请求体、密钥或 cookie。删账号时 `actor_user_id` 置空，审计行保留。
 - **对局记录**：`game_events` 是每局的完整历史，含模型调用的思考、工具调用与 token 用量，
-  控制台房间页的「详细」档可以看到。成本核算目前只能从这里加总（M5 做指标）。
+  控制台房间页的「详细」档可以看到。
+- **指标**：`GET /v1/admin/metrics`（管理员只读）给动作延迟分位、错误率、卡住的对局、
+  AI 成功率与 token 用量；口径见 `docs/m5-02-metrics-plan.md`。计数是**每进程**的。
 - **健康检查**：`GET /health` 是唯一的探针接口。
+
+## 7.1 容量
+
+实测方法与数字见 `docs/m5-01-capacity-plan.md`。目标负载是 100 个活跃对局 / 1000 在线 / 每秒 20 次动作，
+单进程实测读容量约 700–1000 次/秒（纯 CPU 上限），目标值约占三分之一。
+
+部署时必须满足三条，缺一条都扛不住 1000 在线：
+
+1. **`ulimit -n` ≥ 8192**：每个在线页面占一条长连接，macOS/容器默认的 256 会在几百人时就开始
+   连接失败。容器用 `--ulimit nofile=16384:16384`，systemd 用 `LimitNOFILE=`。
+2. **`DATABASE_POOL_MAX=40`**：读路径每个请求要三条连接（并发查实例 / 席位 / 记录），
+   池 10 时 p99 差三倍。
+3. **数据库与 API 同宿主或同网络**：跨层的每跳延迟会直接乘在每个请求上；读路径每次 5 条 SQL。
+
+再往上加人只需要加 `--role=api` 副本（进程无状态；`/v1/admin/metrics` 与限流是每副本的，
+要么前面挡一层，要么按副本数折算）。改完用同一脚本复验：
+
+```bash
+ulimit -n 16384
+DATABASE_URL=…/vbrpg_load LOAD_BASE_URL=http://127.0.0.1:8280 pnpm load:test   # 只对一次性库跑
+```
 
 ## 8. 排障清单
 

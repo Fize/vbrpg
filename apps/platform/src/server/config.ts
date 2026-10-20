@@ -6,6 +6,7 @@ const configSchema = z.object({
   PORT: z.coerce.number().int().min(1).max(65535).default(3000),
   LOG_LEVEL: z.enum(["fatal", "error", "warn", "info", "debug", "trace"]).default("info"),
   DATABASE_URL: z.string().min(1).optional(),
+  DATABASE_POOL_MAX: z.coerce.number().int().min(1).max(200).default(10),
   PLATFORM_CREDENTIAL_KEY: z.string().min(1).optional(),
   PLATFORM_CREDENTIAL_KEY_VERSION: z.coerce.number().int().positive().default(1),
   TRUSTED_WEB_ORIGINS: z.string().optional(),
@@ -16,6 +17,8 @@ export interface ApiConfig {
   port: number;
   logLevel: "fatal" | "error" | "warn" | "info" | "debug" | "trace";
   databaseUrl?: string;
+  /** Postgres connections per process; a read-heavy page needs more than the old fixed 10. */
+  databasePoolMax: number;
   credentialKey?: CredentialKey;
   trustedOrigins: string[];
   sessionCookieSecure: boolean;
@@ -62,6 +65,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ApiConfig {
     port: parsed.PORT,
     logLevel: parsed.LOG_LEVEL,
     ...(parsed.DATABASE_URL === undefined ? {} : { databaseUrl: parsed.DATABASE_URL }),
+    databasePoolMax: parsed.DATABASE_POOL_MAX,
     ...(credentialKey === undefined ? {} : { credentialKey }),
     trustedOrigins: resolveTrustedOrigins(parsed),
     // Development stays usable over loopback HTTP; every other environment is https.

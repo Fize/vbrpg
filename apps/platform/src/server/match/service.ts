@@ -823,14 +823,18 @@ export function createMatchService(options: {
     },
 
     async read({ actor, instanceId }) {
-      const instance = await getGameInstance(db, instanceId);
+      // The three reads stand alone, so they go out together: a page that everyone polls is three
+      // round trips either way, and one round trip of latency is what a poller feels.
+      const [instance, seats, rows] = await Promise.all([
+        getGameInstance(db, instanceId),
+        listGameParticipants(db, instanceId),
+        listGameEvents(db, instanceId),
+      ]);
       if (!instance) throw new AppError(404, "MATCH_NOT_FOUND", "No such match");
       const game = requireGame(instance.game_id);
-      const seats = await listGameParticipants(db, instanceId);
       // Any signed-in account may watch any match; holding a seat is what changes the view.
       const mine = seats.find((seat) => seat.actor_user_id === actor.userId);
 
-      const rows = await listGameEvents(db, instanceId);
       const state = stateOf(instance);
       return {
         summary: summarize(
