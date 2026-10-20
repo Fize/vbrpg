@@ -1,7 +1,12 @@
 import assert from "node:assert/strict";
 import { describe, expect, it } from "vitest";
 import type { GameState } from "../../shared/index.js";
-import { parseVisibilityRule, projectPlayerView, type Viewer } from "./projector.js";
+import {
+  parseVisibilityRule,
+  projectPlayerView,
+  projectWaiting,
+  type Viewer,
+} from "./projector.js";
 
 const HIDDEN_VALUE = "do-not-leak";
 
@@ -153,6 +158,75 @@ describe("player view projection", () => {
         /Visibility rule for "secret"/,
       );
       expect(() => projectPlayerView(visibility({ secret: rule }), state(), werewolf)).toThrow();
+    }
+  });
+});
+
+describe("the waiting point", () => {
+  const base = {
+    instanceId: "instance-1",
+    gameVersionId: "werewolf@1.0.0",
+    engineVersion: "core-1",
+    status: "waiting" as const,
+    sequence: 3,
+    stepId: "night",
+    variables: {},
+    randomSeed: "seed-1",
+    participants: [
+      {
+        participantId: "p1",
+        control: "human" as const,
+        status: "active" as const,
+        roleId: "werewolf",
+      },
+      {
+        participantId: "p2",
+        control: "human" as const,
+        status: "active" as const,
+        roleId: "villager",
+      },
+    ],
+  };
+
+  it("is public by default, and says so without the game asking", () => {
+    const state = {
+      ...base,
+      waiting: {
+        kind: "collectInput" as const,
+        stepId: "night",
+        participantIds: ["p1"],
+        actions: ["nightKill"],
+      },
+    };
+    // No rule for `waiting`: everybody sees who is being asked, which is what undercover relies on.
+    expect(projectWaiting({}, state, { kind: "spectator" })?.participantIds).toEqual(["p1"]);
+    expect(
+      projectWaiting({}, state, { kind: "participant", participantId: "p2" })?.participantIds,
+    ).toEqual(["p1"]);
+  });
+
+  it("hides who is asked when the game says the turn belongs to a role", () => {
+    const state = {
+      ...base,
+      waiting: {
+        kind: "collectInput" as const,
+        stepId: "night",
+        participantIds: ["p1"],
+        actions: ["nightKill"],
+      },
+    };
+    const visibility = { waiting: { role: "werewolf" } };
+
+    // The wolf sees the turn it owes; the villager and the audience see only that it is night.
+    expect(
+      projectWaiting(visibility, state, { kind: "participant", participantId: "p1" }),
+    ).toMatchObject({ participantIds: ["p1"], actions: ["nightKill"] });
+    for (const viewer of [
+      { kind: "participant" as const, participantId: "p2" },
+      { kind: "spectator" as const },
+    ]) {
+      const waiting = projectWaiting(visibility, state, viewer);
+      expect(waiting).toMatchObject({ stepId: "night", participantIds: [], actions: [] });
     }
   });
 });

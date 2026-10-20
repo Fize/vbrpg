@@ -19,6 +19,7 @@ import { platformEventTypes } from "../../shared/index.js";
 import {
   EngineError,
   projectPlayerView,
+  projectWaiting,
   resolveVisibility,
   type GameModule,
   type GameRegistry,
@@ -1065,12 +1066,27 @@ export function createMatchService(options: {
         if (request.status !== "pending") {
           throw new AppError(409, "TAKEOVER_CLOSED", "That question has already been answered");
         }
-        // The seat's holders answer about their own table; an audience question is open to anyone
-        // signed in, because by definition nobody at that table is left.
+        // A public turn is answered by the whole table; a hidden one only by the seats it names —
+        // otherwise the question would tell the table who has a night role.
         if (request.audience === "players") {
-          const holders = await findHumanSeatHolderIds(transaction, instanceId);
-          if (!holders.includes(actor.userId)) {
+          const instance = await getGameInstance(transaction, instanceId);
+          if (!instance) throw new AppError(404, "MATCH_NOT_FOUND", "No such match");
+          const game = requireGame(instance.game_id);
+          const state = stateOf(instance);
+          const seats = await listGameParticipants(transaction, instanceId);
+          const mySeat = seats.find(
+            (seat) => seat.actor_user_id === actor.userId && seat.control === "human",
+          );
+          if (mySeat === undefined) {
             throw new AppError(403, "NOT_ASKED", "Only the players at this table may answer");
+          }
+          const waiting = projectWaiting(resolveVisibility(game.visibility, state), state, {
+            kind: "participant",
+            participantId: mySeat.id,
+          });
+          const askedAll = waiting?.participantIds.length === state.waiting?.participantIds.length;
+          if (!askedAll && !(waiting?.participantIds ?? []).includes(mySeat.id)) {
+            throw new AppError(403, "NOT_ASKED", "This turn is not one you were asked about");
           }
         }
         const recorded = await recordTakeoverAnswer(transaction, {
@@ -1243,6 +1259,22 @@ export function createMatchService(options: {
       const mine = seats.find((seat) => seat.actor_user_id === actor.userId);
 
       const state = stateOf(instance);
+      const visibility = resolveVisibility(game.visibility, state);
+      const waiting = projectWaiting(
+        visibility,
+        state,
+        mine === undefined
+          ? { kind: "spectator" }
+          : { kind: "participant", participantId: mine.id },
+      );
+      // A hidden turn may only be answered by the seats it names; a public one by the whole table.
+      const askedAll = waiting?.participantIds.length === state.waiting?.participantIds.length;
+      const mySeat = seats.find(
+        (seat) => seat.actor_user_id === actor.userId && seat.control === "human",
+      );
+      const mayAnswer =
+        mySeat !== undefined &&
+        (askedAll || ((waiting?.participantIds ?? []) as string[]).includes(mySeat.id));
       return {
         summary: summarize(
           instance,
@@ -1264,7 +1296,7 @@ export function createMatchService(options: {
           persona: seat.control === "ai" ? publicPersona(readPersona(seat.persona)) : null,
         })),
         view: mine ? viewFor(game, state, mine.id) : spectatorViewFor(game, state),
-        waiting: state.waiting,
+        waiting,
         // The same words an AI seat is given: a human seat deserves the rules it is playing by.
         briefing: mine ? (game.briefing?.(state, mine.id) ?? null) : null,
         record: rows.map(toRecordRow),
@@ -1288,10 +1320,7 @@ export function createMatchService(options: {
                 deadlineAt: openQuestion.deadline_at.toISOString(),
                 canDecide:
                   openQuestion.status === "pending" &&
-                  (openQuestion.audience === "spectators" ||
-                    seats.some(
-                      (seat) => seat.actor_user_id === actor.userId && seat.control === "human",
-                    )),
+                  (openQuestion.audience === "spectators" || mayAnswer),
               },
       };
     },

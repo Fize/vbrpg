@@ -106,6 +106,26 @@ export function projectPlayerView(
   };
 }
 
+/**
+ * The waiting point is private by default in exactly one sense: a game that hides a turn has to say
+ * so. `visibility.waiting` names who may see *who is being asked*; the step name stays public,
+ * because "it is night" is not the secret — who is asked at night is.
+ */
+export function projectWaiting(
+  visibility: Visibility,
+  state: GameState,
+  viewer: Viewer,
+): GameState["waiting"] {
+  const waiting = state.waiting;
+  if (waiting === null) return null;
+  const rule = parseVisibilityRules(visibility).get("waiting");
+  if (rule === undefined || rule.kind === "public") return waiting;
+  const viewerRole =
+    viewer.kind === "participant" ? roleOf(state, viewer.participantId) : undefined;
+  if (isVisibleTo(rule, viewer, viewerRole)) return waiting;
+  return { ...waiting, participantIds: [], actions: [] };
+}
+
 function projectAvailableActions(state: GameState, viewer: Viewer): PlayerView["availableActions"] {
   const waiting = state.waiting;
   if (!waiting || viewer.kind === "spectator") return [];

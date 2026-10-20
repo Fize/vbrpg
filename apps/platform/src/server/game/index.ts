@@ -10,5 +10,10 @@ export type {
   VisibilitySource,
 } from "./module.js";
 export { allowedActions, resolveVisibility, roomAudienceActions } from "./module.js";
-export { parseVisibilityRule, parseVisibilityRules, projectPlayerView } from "./projector.js";
+export {
+  parseVisibilityRule,
+  parseVisibilityRules,
+  projectPlayerView,
+  projectWaiting,
+} from "./projector.js";
 export type { Viewer, Visibility, VisibilityRule } from "./projector.js";
