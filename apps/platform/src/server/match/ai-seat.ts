@@ -26,8 +26,19 @@ import { readPersona } from "./persona.js";
 /** A reasoning model spends a few hundred tokens thinking before it acts; leave room for both. */
 const DEFAULT_MAX_TOKENS = 2048;
 const DEFAULT_MAX_CALLS_PER_TURN = 3;
-/** A turn may spend every call it is allowed, each of them capped by the model timeout. */
-const DEFAULT_TURN_LEASE_MS = MODEL_CALL_TIMEOUT_MS * DEFAULT_MAX_CALLS_PER_TURN + 30_000;
+/**
+ * A provider that is briefly unreachable is worth waiting for; one that never comes back is not.
+ * Five attempts, backing off exponentially, and then the match is paused rather than spoiled.
+ */
+const MODEL_ATTEMPTS = 5;
+const MODEL_BACKOFF_MS = [1_000, 2_000, 4_000, 8_000];
+/** Worst case for one turn: every attempt timing out, with the pauses in between. */
+const DEFAULT_TURN_LEASE_MS =
+  MODEL_CALL_TIMEOUT_MS * MODEL_ATTEMPTS +
+  MODEL_BACKOFF_MS.reduce((sum, ms) => sum + ms, 0) +
+  30_000;
+
+const sleep = (ms: number): Promise<void> => new Promise((done) => setTimeout(done, ms));
 
 /** A seat plays with the platform's shared model binding. */
 export type SeatBinding = ModelBinding;
@@ -48,6 +59,8 @@ export function createAiSeatRunner(deps: {
   /** Names this process in the turn lease; two workers with the same name would share a claim. */
   workerId?: string;
   leaseMs?: number;
+  /** Pauses between provider attempts; tests shorten it so a failure path is not a sleep. */
+  backoffMs?: readonly number[];
 }): AiSeatRunner {
   const { db, registry, service, credentialKey } = deps;
   const workerId = deps.workerId ?? `worker-${process.pid}`;
@@ -56,6 +69,7 @@ export function createAiSeatRunner(deps: {
   const logger = deps.logger ?? console;
   const maxTokens = deps.maxTokens ?? DEFAULT_MAX_TOKENS;
   const maxCallsPerTurn = deps.maxCallsPerTurn ?? DEFAULT_MAX_CALLS_PER_TURN;
+  const backoffMs = deps.backoffMs ?? MODEL_BACKOFF_MS;
 
   /** Which model an AI seat plays with: the platform's shared binding. */
   async function chooseBinding(): Promise<SeatBinding | null> {
@@ -143,6 +157,27 @@ export function createAiSeatRunner(deps: {
      */
     let lastFeedback: string | undefined;
 
+    /** Exponential backoff around one model call; the budget is the turn's, not the call's. */
+    const callWithRetry = async (): Promise<Awaited<ReturnType<ModelClient["call"]>>> => {
+      for (;;) {
+        modelAttempts += 1;
+        try {
+          return await client.call({
+            endpoint: binding.endpoint,
+            apiKey: binding.apiKey,
+            model: binding.modelId,
+            messages,
+            tools: prompt.tools,
+            maxTokens: binding.maxTokens,
+            timeoutMs: MODEL_CALL_TIMEOUT_MS,
+          });
+        } catch (error) {
+          if (modelAttempts >= MODEL_ATTEMPTS) throw error;
+          await sleep(backoffMs[modelAttempts - 1] ?? backoffMs.at(-1) ?? 1_000);
+        }
+      }
+    };
+
     /** Advances the counter the prompt reads, so every retry states its own remaining budget. */
     function nextAttempt(reason: string): string {
       promptInput.attempt.index += 1;
@@ -153,16 +188,24 @@ export function createAiSeatRunner(deps: {
     /** Never worth another call: the next one would be the (limit + 1)th. */
     const exhausted = (callIndex: number) => callIndex + 1 >= maxCallsPerTurn;
 
+    /** Attempts spent on the provider in this turn, across every call the turn is allowed. */
+    let modelAttempts = 0;
+
     for (let callIndex = 0; callIndex < maxCallsPerTurn; callIndex += 1) {
-      const result = await client.call({
-        endpoint: binding.endpoint,
-        apiKey: binding.apiKey,
-        model: binding.modelId,
-        messages,
-        tools: prompt.tools,
-        maxTokens: binding.maxTokens,
-        timeoutMs: MODEL_CALL_TIMEOUT_MS,
-      });
+      let result: Awaited<ReturnType<ModelClient["call"]>>;
+      try {
+        result = await callWithRetry();
+      } catch (error) {
+        // Five attempts and the provider still would not answer: the match stops where it is.
+        await service.pauseForModelFailure({
+          instanceId: target.instanceId,
+          participantId: seat.id,
+          turnKey,
+          message: error instanceof Error ? error.message : String(error),
+          attempts: modelAttempts,
+        });
+        return "failed";
+      }
       const call = {
         payload: {
           content: result.content,

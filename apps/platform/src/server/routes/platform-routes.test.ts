@@ -297,6 +297,12 @@ function fakeMatchService(
       seen.push(`submit:${request.participantKey}:${idempotencyKey}`);
       return { replayed: false, summary, view };
     },
+    sweepTurns: async () => ({ asked: [], ended: [], takenOver: [] }),
+    decideTakeover: async ({ instanceId, requestId, decision }) => {
+      seen.push(`takeover:${instanceId}:${requestId}:${decision}`);
+      return { outcome: decision === "accept" ? "accepted" : "rejected" };
+    },
+    pauseForModelFailure: async () => ({ ...summary, status: "paused" }),
     read: async ({ instanceId }) => {
       seen.push(`read:${instanceId}`);
       return {
@@ -308,6 +314,7 @@ function fakeMatchService(
         briefing: null,
         record: [],
         actions: [],
+        takeover: null,
       };
     },
     ...overrides,
@@ -1303,5 +1310,47 @@ describe("match routes", () => {
     });
     assert.equal(response.statusCode, 404);
     assert.equal(response.json().code, "MATCH_NOT_FOUND");
+  });
+});
+
+describe("takeover answers", () => {
+  it("passes the decision through and refuses a request without a csrf token", async () => {
+    const passwordHash = await hashPassword(PASSWORD);
+    const state = createFakeStore({
+      passwordHash,
+      users: [makeUser({ passwordHash, username: "alice" })],
+    });
+    const service = fakeMatchService();
+    const app = await createApp(state, service);
+    const { cookie, body } = await login(app, "alice");
+
+    const accepted = await app.inject({
+      method: "POST",
+      url: `/v1/instances/${MATCH_ID}/takeover`,
+      headers: { cookie, origin: ORIGIN, "x-csrf-token": body.csrfToken ?? "" },
+      payload: { requestId: MATCH_ID, decision: "accept" },
+    });
+    assert.equal(accepted.statusCode, 200, accepted.body);
+    assert.deepEqual(accepted.json(), { outcome: "accepted" });
+    assert.ok(
+      service.seen.includes(`takeover:${MATCH_ID}:${MATCH_ID}:accept`),
+      "the answer reaches the service",
+    );
+
+    const unsigned = await app.inject({
+      method: "POST",
+      url: `/v1/instances/${MATCH_ID}/takeover`,
+      headers: { cookie, origin: ORIGIN },
+      payload: { requestId: MATCH_ID, decision: "reject" },
+    });
+    assert.equal(unsigned.statusCode, 403);
+
+    const malformed = await app.inject({
+      method: "POST",
+      url: `/v1/instances/${MATCH_ID}/takeover`,
+      headers: { cookie, origin: ORIGIN, "x-csrf-token": body.csrfToken ?? "" },
+      payload: { requestId: MATCH_ID, decision: "maybe" },
+    });
+    assert.equal(malformed.statusCode, 400);
   });
 });

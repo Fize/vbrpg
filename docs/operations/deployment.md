@@ -30,7 +30,9 @@ node apps/platform/dist/server/main.js --role=both     # 单进程（本地演�
 | `TRUSTED_WEB_ORIGINS` | 生产必需 | 逗号分隔的精确来源，仅这些来源可发 cookie 鉴权的写请求 |
 | `PORT` / `LOG_LEVEL` / `NODE_ENV` | 否 | 端口 / 日志级别 / 环境 |
 | `WORKER_ID` / `WORKER_POLL_INTERVAL_MS` | 否 | worker 标识与轮询间隔（默认 1000ms） |
-| `MATCH_IDLE_TIMEOUT_MS` | 否（默认 `1800000`） | 多久没有推进就把对局作废 |
+| `MATCH_TURN_TIMEOUT_MS` | 否（默认 `600000`） | 真人席位占着一个回合多久之后开始征询托管 |
+| `MATCH_TAKEOVER_RESPONSE_MS` | 否（默认 `30000`） | 征询的应答窗口；无人应答即结束对局 |
+| `MATCH_VIEWER_FRESHNESS_MS` | 否（默认 `600000`） | 多久之内有人读过这一局才算「有观众」 |
 | `DATABASE_POOL_MAX` | 否（默认 `10`） | 每个进程的 PostgreSQL 连接数上限（1–200）；容量见 §7 |
 
 启动时的硬约束：生产环境缺主密钥直接拒绝启动；`TRUSTED_WEB_ORIGINS` 在生产必须全部是 `https://`；
@@ -131,6 +133,22 @@ ulimit -n 16384
 DATABASE_URL=…/vbrpg_load LOAD_BASE_URL=http://127.0.0.1:8280 pnpm load:test   # 只对一次性库跑
 ```
 
+## 7.2 回合时限与托管
+
+一局只推进不等人这件事由平台负责，规则本身不看时钟：
+
+- 真人席位被问到时开始计时（`MATCH_TURN_TIMEOUT_MS`，默认 10 分钟），**AI 席位不计时**；单局不设总时限。
+- 到期后平台向这局**所有仍持真人席位的账号**征询「是否把该席位交给 AI」，窗口
+  `MATCH_TAKEOVER_RESPONSE_MS`（默认 30 秒）：**无人应答即结束对局**；**任何一人拒绝立即结束**；
+  无人拒绝且至少一人同意 → 窗口结束时席位换成一个新的随机 AI（新人格），该席位人类说过的话
+  成为它的历史，往后的回合与其它 AI 席位完全一致。
+- 这局已经没有真人席位时，改为问**在场观众**（`MATCH_VIEWER_FRESHNESS_MS` 内读过这一局的人）；
+  连观众都没有 → 直接结束。在场信号来自读请求，写进 `game_instances.last_viewed_at`，每局最多一分钟写一次。
+- 结束都写成 `cancelled`，并在 `game_events` 里留一条 `takeoverDecided`（`outcome` 是
+  `applied` / `rejected` / `expired` / `noAudience`），记录、审计都保留。
+- 模型调用失败会指数退避重试（1s/2s/4s/8s，最多 5 次尝试）；5 次都不通 → 对局 `paused`，
+  进度不丢，恢复后从同一个等待点继续。
+
 ## 8. 排障清单
 
 | 现象 | 先看什么 |
@@ -140,7 +158,9 @@ DATABASE_URL=…/vbrpg_load LOAD_BASE_URL=http://127.0.0.1:8280 pnpm load:test  
 | AI 席位不动 | 是否启用了供应商与模型；worker 是否在跑；`select status from game_instances` 是否为 `running`/`waiting` |
 | 模型调用失败 | 控制台「模型服务 → 测试连接」；失败原因是中文的（密钥被拒绝 / 触发限流 / 超时 …） |
 | 供应商连接测试 500 | 主密钥与库中 `credential_key_version` 不匹配，按 `credential-rotation.md` 核对版本与密钥 |
-| 对局卡在等待 | 房间页看「等谁」，`waiting.participantIds` 指向的席位是不是真人却没刷新页面 |
+| 对局卡在等待 | 房间页看「等谁」；真人席位会在 10 分钟后进入托管征询，界面会弹窗 |
+| 出现「是否交给 AI 接管」却没弹窗 | 只有这局的玩家能表态（`takeover.canDecide`）；换没有席位的时间窗内没人应答会直接结束这局 |
+| 对局被 `paused` | 模型供应商连续 5 次调用失败；修好供应商后管理员在对局运维里恢复 |
 
 ## 9. 明确不做
 

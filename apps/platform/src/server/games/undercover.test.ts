@@ -192,7 +192,9 @@ describe("undercover rules", () => {
 
     const voting = discussAll(described, 3);
     expect(voting.waiting?.participantIds).toEqual(["p1"]);
-    const afterFirstVote = apply(voting, [{ type: "vote", actor: "p1", payload: { target: "p2" } }]);
+    const afterFirstVote = apply(voting, [
+      { type: "vote", actor: "p1", payload: { target: "p2" } },
+    ]);
     expect(afterFirstVote.waiting?.participantIds).toEqual(["p2"]);
   });
 

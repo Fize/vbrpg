@@ -24,16 +24,24 @@ import {
   type SetupField,
 } from "../game/index.js";
 import { AppError } from "../runtime/index.js";
-import { dealPersonas, publicPersona, readPersona } from "./persona.js";
+import { dealPersonas, publicPersona, randomPersona, readPersona } from "./persona.js";
 import { resolveSeatReferences } from "./seat-reference.js";
 import { seededIndex } from "../game/seeded.js";
 import {
   advanceGameInstance,
+  closeTakeoverRequest,
   createGameInstance,
+  createTakeoverRequest,
+  findDueTakeoverRequests,
   findEventByIdempotencyKey,
-  findIdleInstanceIds,
+  findHumanSeatHolderIds,
+  findHumanlessMatches,
+  findOpenTakeoverRequest,
   findPlatformUserByUsername,
+  findTakeoverRequest,
+  findTurnTimeouts,
   getGameInstance,
+  handSeatToAi,
   insertGameEvent,
   insertGameParticipants,
   listGameEvents,
@@ -41,11 +49,14 @@ import {
   listGameParticipants,
   listSeatsForUser,
   lockGameInstance,
+  markInstanceViewed,
   recordAuditLog,
+  recordTakeoverAnswer,
   setInstanceStatus,
   updateGameParticipantStatus,
   type Database,
 } from "../db/index.js";
+import type { JsonObject } from "../db/types.js";
 
 /** A game never produces more than this many derived events out of one submission. */
 const MAX_DERIVED_EVENTS = 32;
@@ -53,9 +64,56 @@ const MAX_DERIVED_EVENTS = 32;
 /** Statuses a match accepts input in. Anything else is a lifecycle an administrator chose. */
 const ACTIVE_STATUSES: ReadonlyArray<GameState["status"]> = ["created", "running", "waiting"];
 
+/**
+ * Presence is written at most once a minute per match: a page polls every three seconds, and one row
+ * of "somebody looked" per reader would be a write for every read. The map is per process, so a
+ * restart only costs one extra write.
+ */
+const VIEWED_THROTTLE_MS = 60_000;
+const viewedAt = new Map<string, number>();
+
+function shouldMarkViewed(instanceId: string): boolean {
+  const now = Date.now();
+  const last = viewedAt.get(instanceId) ?? 0;
+  if (now - last < VIEWED_THROTTLE_MS) return false;
+  if (viewedAt.size > 5_000) viewedAt.clear();
+  viewedAt.set(instanceId, now);
+  return true;
+}
+
 export interface MatchActor {
   userId: string;
   isAdmin: boolean;
+}
+
+export interface SweepTurnsInput {
+  /** How long a human seat may sit on its turn before the table is asked about it. */
+  turnTimeoutMs: number;
+  /** How long the table has to answer. Silence is not consent: nobody answering ends the match. */
+  responseMs: number;
+  /** How recently somebody must have read a match to count as its audience. */
+  viewerFreshnessMs: number;
+  limit?: number;
+}
+
+export interface SweepTurnsResult {
+  /** Matches where the table (or the audience) is now being asked something. */
+  asked: string[];
+  /** Matches closed by the sweep: refused, unanswered, or with nobody left to play for. */
+  ended: string[];
+  /** Seats that changed hands. */
+  takenOver: string[];
+}
+
+/** The open question on a match, as the reader needs it: what is asked, and whether they may answer. */
+export interface TakeoverView {
+  requestId: string;
+  /** Null when the question is about the match itself rather than one seat. */
+  seatKey: string | null;
+  audience: "players" | "spectators";
+  status: "pending" | "accepted";
+  deadlineAt: string;
+  canDecide: boolean;
 }
 
 /** One model turn as the executor sees it: the call that came back, and the action it asked for. */
@@ -119,10 +177,27 @@ export interface MatchService {
   /** Records a turn that produced no action: one `aiFailed` row for the game to react to. */
   recordFailure(input: RecordFailureInput): Promise<MatchSummary>;
   /**
-   * Ends matches nobody has pushed forward in `idleMs`. The row lock is what keeps this from
-   * racing a submission; a match that moved since the scan is left alone.
+   * The clock behind every turn: asks the table whether an AI may take over a seat that stopped
+   * acting, closes matches whose question went unanswered or was refused, and closes matches that
+   * have nobody at the table and nobody watching. The row lock keeps each step off a live
+   * submission; a match that moved since the scan is left alone.
    */
-  expireIdle(input: { idleMs: number; limit?: number }): Promise<{ expired: string[] }>;
+  sweepTurns(input: SweepTurnsInput): Promise<SweepTurnsResult>;
+  /** One answer to the question on this match. First write wins; a refusal ends the match. */
+  decideTakeover(input: {
+    actor: MatchActor;
+    instanceId: string;
+    requestId: string;
+    decision: "accept" | "reject";
+  }): Promise<{ outcome: "accepted" | "rejected" }>;
+  /** A model that would not answer after every retry: the match stops where it is, keeping progress. */
+  pauseForModelFailure(input: {
+    instanceId: string;
+    participantId: string;
+    turnKey: string;
+    message: string;
+    attempts: number;
+  }): Promise<MatchSummary>;
   submit(input: {
     actor: MatchActor;
     instanceId: string;
@@ -137,6 +212,7 @@ export interface MatchService {
     briefing: string | null;
     record: MatchRecordRow[];
     actions: GameAction[];
+    takeover: TakeoverView | null;
   }>;
 }
 
@@ -352,6 +428,209 @@ export function createMatchService(options: {
       throw new AppError(409, "SEQUENCE_CONFLICT", "Another write advanced this match first");
     }
     return { state, lastSequence };
+  }
+
+  /**
+   * Closes a match the platform decided to end. The rules never see a clock or a vote of confidence,
+   * so the reason is recorded as a platform event and the status is set afterwards.
+   */
+  async function endMatch(
+    transaction: Transaction<Database>,
+    input: {
+      instanceId: string;
+      outcome: "rejected" | "expired" | "noAudience";
+      actorUserId: string | null;
+      request?: { id: string; participantId: string | null };
+    },
+  ): Promise<boolean> {
+    const instance = await lockGameInstance(transaction, input.instanceId);
+    if (!instance || !ACTIVE_STATUSES.includes(instance.status)) return false;
+    const state = stateOf(instance);
+    const applied = await applyEvent(transaction, {
+      game: requireGame(instance.game_id),
+      instanceId: input.instanceId,
+      state: { ...state, sequence: instance.current_sequence },
+      event: {
+        eventId: randomUUID(),
+        instanceId: input.instanceId,
+        sequence: instance.current_sequence + 1,
+        type: platformEventTypes.takeoverDecided,
+        participantId: input.request?.participantId ?? null,
+        actorUserId: input.actorUserId,
+        stepId: state.stepId,
+        occurredAtMs: Date.now(),
+        idempotencyKey: `${input.instanceId}:takeover:${input.request?.id ?? "audience"}:${input.outcome}`,
+        payload: {
+          outcome: input.outcome,
+          ...(input.request === undefined ? {} : { requestId: input.request.id }),
+          waiting: state.waiting?.participantIds ?? [],
+        },
+        usage: null,
+      },
+    });
+    await advanceGameInstance(transaction, {
+      instanceId: input.instanceId,
+      expectedSequence: applied.lastSequence,
+      state: { ...applied.state, status: "cancelled", waiting: null },
+    });
+    if (input.request !== undefined) {
+      // The question dies with the match: leaving it open would keep asking about a closed table.
+      await closeTakeoverRequest(transaction, {
+        requestId: input.request.id,
+        status: "expired",
+        decidedAt: new Date(),
+      });
+    }
+    await recordAuditLog(transaction, {
+      id: randomUUID(),
+      actorUserId: input.actorUserId,
+      action: "match.takeover",
+      resourceType: "game_instance",
+      resourceId: input.instanceId,
+      metadata: { outcome: input.outcome, requestId: input.request?.id ?? null },
+      succeeded: true,
+    });
+    return true;
+  }
+
+  /**
+   * The seat changes hands. The new holder is an AI with a persona of its own; everything the seat
+   * said while a human held it stays in the record, so it reads as this seat's own history.
+   */
+  async function applyTakeover(
+    transaction: Transaction<Database>,
+    request: { id: string; instance_id: string; participant_id: string | null },
+  ): Promise<boolean> {
+    const instance = await lockGameInstance(transaction, request.instance_id);
+    if (!instance || !ACTIVE_STATUSES.includes(instance.status)) return false;
+    if (request.participant_id === null) {
+      // Nobody objected to an AI-only match carrying on; there is nothing to hand over.
+      await closeTakeoverRequest(transaction, {
+        requestId: request.id,
+        status: "applied",
+        decidedAt: new Date(),
+      });
+      return false;
+    }
+    const seats = await listGameParticipants(transaction, request.instance_id);
+    const seat = seats.find((candidate) => candidate.id === request.participant_id);
+    if (!seat || seat.control !== "human") {
+      await closeTakeoverRequest(transaction, {
+        requestId: request.id,
+        status: "expired",
+        decidedAt: new Date(),
+      });
+      return false;
+    }
+
+    const state = stateOf(instance);
+    const handedOver = {
+      ...state,
+      participants: state.participants.map((participant) =>
+        participant.participantId === seat.id
+          ? { ...participant, control: "ai" as const }
+          : participant,
+      ),
+    };
+    await applyEvent(transaction, {
+      game: requireGame(instance.game_id),
+      instanceId: request.instance_id,
+      state: { ...handedOver, sequence: instance.current_sequence },
+      event: {
+        eventId: randomUUID(),
+        instanceId: request.instance_id,
+        sequence: instance.current_sequence + 1,
+        type: platformEventTypes.takeoverDecided,
+        participantId: seat.id,
+        actorUserId: null,
+        stepId: state.stepId,
+        occurredAtMs: Date.now(),
+        idempotencyKey: `${request.instance_id}:takeover:${request.id}:applied`,
+        payload: { outcome: "applied", requestId: request.id, seatKey: seat.participant_key },
+        usage: null,
+      },
+    });
+    await handSeatToAi(transaction, {
+      instanceId: request.instance_id,
+      participantId: seat.id,
+      persona: randomPersona() as unknown as JsonObject,
+    });
+    await closeTakeoverRequest(transaction, {
+      requestId: request.id,
+      status: "applied",
+      decidedAt: new Date(),
+    });
+    await recordAuditLog(transaction, {
+      id: randomUUID(),
+      actorUserId: null,
+      action: "match.takeover",
+      resourceType: "game_instance",
+      resourceId: request.instance_id,
+      metadata: { outcome: "applied", requestId: request.id, seatKey: seat.participant_key },
+      succeeded: true,
+    });
+    return true;
+  }
+
+  /** A human seat ran out of time: ask the table, or close the match if there is nobody to ask. */
+  async function openSeatQuestion(
+    transaction: Transaction<Database>,
+    input: { instanceId: string; now: Date; responseMs: number; viewerFreshnessMs: number },
+  ): Promise<"asked" | "ended" | "none"> {
+    const instance = await lockGameInstance(transaction, input.instanceId);
+    if (!instance || !ACTIVE_STATUSES.includes(instance.status)) return "none";
+    const state = stateOf(instance);
+    const asked = state.waiting?.participantIds ?? [];
+    const seats = await listGameParticipants(transaction, input.instanceId);
+    const seat = seats.find(
+      (candidate) =>
+        asked.includes(candidate.id) &&
+        candidate.control === "human" &&
+        candidate.status === "active",
+    );
+    if (!seat) return "none";
+
+    const holders = await findHumanSeatHolderIds(transaction, input.instanceId);
+    if (holders.length === 0) return openAudienceQuestion(transaction, { ...input, instance });
+
+    const created = await createTakeoverRequest(transaction, {
+      id: randomUUID(),
+      instance_id: input.instanceId,
+      participant_id: seat.id,
+      audience: "players",
+      deadline_at: new Date(input.now.getTime() + input.responseMs),
+    });
+    return created ? "asked" : "none";
+  }
+
+  /** Nobody at the table any more: the audience decides whether this match is still worth playing. */
+  async function openAudienceQuestion(
+    transaction: Transaction<Database>,
+    input: {
+      instanceId: string;
+      now: Date;
+      responseMs: number;
+      viewerFreshnessMs: number;
+      instance: { last_viewed_at: Date | null };
+    },
+  ): Promise<"asked" | "ended" | "none"> {
+    const watchedAt = input.instance.last_viewed_at?.getTime() ?? 0;
+    if (watchedAt < input.now.getTime() - input.viewerFreshnessMs) {
+      const ended = await endMatch(transaction, {
+        instanceId: input.instanceId,
+        outcome: "noAudience",
+        actorUserId: null,
+      });
+      return ended ? "ended" : "none";
+    }
+    const created = await createTakeoverRequest(transaction, {
+      id: randomUUID(),
+      instance_id: input.instanceId,
+      participant_id: null,
+      audience: "spectators",
+      deadline_at: new Date(input.now.getTime() + input.responseMs),
+    });
+    return created ? "asked" : "none";
   }
 
   return {
@@ -690,57 +969,154 @@ export function createMatchService(options: {
       });
     },
 
-    async expireIdle({ idleMs, limit }) {
-      const cutoff = new Date(Date.now() - idleMs);
-      const candidates = await findIdleInstanceIds(db, { cutoff, limit: limit ?? 50 });
-      const expired: string[] = [];
-      for (const instanceId of candidates) {
-        const ended = await db.transaction().execute(async (transaction) => {
-          const instance = await lockGameInstance(transaction, instanceId);
-          if (!instance) return false;
-          if (!ACTIVE_STATUSES.includes(instance.status)) return false;
-          // Somebody may have moved it since the scan; that match is not idle.
-          if (instance.updated_at.getTime() > cutoff.getTime()) return false;
+    async sweepTurns({ turnTimeoutMs, responseMs, viewerFreshnessMs, limit }) {
+      const now = new Date();
+      const batch = limit ?? 20;
+      const asked: string[] = [];
+      const ended: string[] = [];
+      const takenOver: string[] = [];
 
-          const state = stateOf(instance);
-          const applied = await applyEvent(transaction, {
-            game: requireGame(instance.game_id),
-            instanceId,
-            state: { ...state, sequence: instance.current_sequence },
-            event: {
-              eventId: randomUUID(),
-              instanceId,
-              sequence: instance.current_sequence + 1,
-              type: platformEventTypes.timerExpired,
-              participantId: null,
+      // Questions whose window has closed: applied if somebody said yes and nobody objected, closed
+      // otherwise. Silence counts as no answer, not as consent.
+      for (const request of await findDueTakeoverRequests(db, { now, limit: batch })) {
+        const resolved = await db.transaction().execute(async (transaction) => {
+          if (request.accepted_by_user_id === null) {
+            const closed = await endMatch(transaction, {
+              instanceId: request.instance_id,
+              outcome: "expired",
               actorUserId: null,
-              stepId: state.stepId,
-              occurredAtMs: Date.now(),
-              idempotencyKey: `${instanceId}:idle:${instance.current_sequence}`,
-              payload: { idleMs, waiting: state.waiting?.participantIds ?? [] },
-              usage: null,
-            },
-          });
-          // The rules do not run on a timeout, so the platform closes the match itself.
-          await advanceGameInstance(transaction, {
-            instanceId,
-            expectedSequence: applied.lastSequence,
-            state: { ...applied.state, status: "cancelled", waiting: null },
-          });
-          await recordAuditLog(transaction, {
-            id: randomUUID(),
-            actorUserId: null,
-            action: "match.expired",
-            resourceType: "game_instance",
-            resourceId: instanceId,
-            metadata: { idleMs },
-            succeeded: true,
-          });
-          return true;
+              request: { id: request.id, participantId: request.participant_id },
+            });
+            return closed ? "ended" : "none";
+          }
+          return (await applyTakeover(transaction, request)) ? "takenOver" : "none";
         });
-        if (ended) expired.push(instanceId);
+        if (resolved === "ended") ended.push(request.instance_id);
+        if (resolved === "takenOver") takenOver.push(request.instance_id);
       }
-      return { expired };
+
+      // Human seats that have sat on their turn for too long.
+      const turnCutoff = new Date(now.getTime() - turnTimeoutMs);
+      for (const instanceId of await findTurnTimeouts(db, { cutoff: turnCutoff, limit: batch })) {
+        const outcome = await db.transaction().execute(async (transaction) => {
+          const instance = await lockGameInstance(transaction, instanceId);
+          // Somebody may have moved it since the scan; a match that moved is not late.
+          if (!instance || !ACTIVE_STATUSES.includes(instance.status)) return "none";
+          if (instance.updated_at.getTime() > turnCutoff.getTime()) return "none";
+          return openSeatQuestion(transaction, { instanceId, now, responseMs, viewerFreshnessMs });
+        });
+        if (outcome === "asked") asked.push(instanceId);
+        if (outcome === "ended") ended.push(instanceId);
+      }
+
+      // Matches with no human seat left and no movement: play for the audience, or not at all.
+      const staleCutoff = new Date(now.getTime() - viewerFreshnessMs);
+      for (const match of await findHumanlessMatches(db, { staleCutoff, limit: batch })) {
+        const outcome = await db.transaction().execute(async (transaction) => {
+          const instance = await lockGameInstance(transaction, match.id);
+          if (!instance || !ACTIVE_STATUSES.includes(instance.status)) return "none";
+          return openAudienceQuestion(transaction, {
+            instanceId: match.id,
+            now,
+            responseMs,
+            viewerFreshnessMs,
+            instance,
+          });
+        });
+        if (outcome === "asked") asked.push(match.id);
+        if (outcome === "ended") ended.push(match.id);
+      }
+
+      return { asked, ended, takenOver };
+    },
+
+    async decideTakeover({ actor, instanceId, requestId, decision }) {
+      return db.transaction().execute(async (transaction) => {
+        const request = await findTakeoverRequest(transaction, requestId);
+        if (!request || request.instance_id !== instanceId) {
+          throw new AppError(404, "TAKEOVER_NOT_FOUND", "No such takeover question");
+        }
+        if (request.status !== "pending") {
+          throw new AppError(409, "TAKEOVER_CLOSED", "That question has already been answered");
+        }
+        // The seat's holders answer about their own table; an audience question is open to anyone
+        // signed in, because by definition nobody at that table is left.
+        if (request.audience === "players") {
+          const holders = await findHumanSeatHolderIds(transaction, instanceId);
+          if (!holders.includes(actor.userId)) {
+            throw new AppError(403, "NOT_ASKED", "Only the players at this table may answer");
+          }
+        }
+        const recorded = await recordTakeoverAnswer(transaction, {
+          requestId,
+          accepted: decision === "accept",
+          userId: actor.userId,
+          decidedAt: new Date(),
+        });
+        if (!recorded) {
+          throw new AppError(409, "TAKEOVER_CLOSED", "Another answer got there first");
+        }
+        if (decision === "accept") return { outcome: "accepted" as const };
+
+        await endMatch(transaction, {
+          instanceId,
+          outcome: "rejected",
+          actorUserId: actor.userId,
+          request: { id: request.id, participantId: request.participant_id },
+        });
+        return { outcome: "rejected" as const };
+      });
+    },
+
+    async pauseForModelFailure(input) {
+      return db.transaction().execute(async (transaction) => {
+        const instance = await lockGameInstance(transaction, input.instanceId);
+        if (!instance) throw new AppError(404, "MATCH_NOT_FOUND", "No such match");
+        if (!ACTIVE_STATUSES.includes(instance.status)) return summarize(instance);
+        const state = stateOf(instance);
+        const applied = await applyEvent(transaction, {
+          game: requireGame(instance.game_id),
+          instanceId: input.instanceId,
+          state: { ...state, sequence: instance.current_sequence },
+          event: {
+            eventId: randomUUID(),
+            instanceId: input.instanceId,
+            sequence: instance.current_sequence + 1,
+            type: platformEventTypes.aiFailed,
+            participantId: input.participantId,
+            actorUserId: null,
+            stepId: state.stepId,
+            occurredAtMs: Date.now(),
+            idempotencyKey: `${input.turnKey}:unavailable:${randomUUID()}`,
+            payload: {
+              code: "MODEL_UNAVAILABLE",
+              message: input.message,
+              attempts: input.attempts,
+            },
+            usage: null,
+          },
+        });
+        // Nothing is lost: the match keeps its progress and resumes from this waiting point.
+        await advanceGameInstance(transaction, {
+          instanceId: input.instanceId,
+          expectedSequence: applied.lastSequence,
+          state: { ...applied.state, status: "paused" },
+        });
+        await recordAuditLog(transaction, {
+          id: randomUUID(),
+          actorUserId: null,
+          action: "match.paused",
+          resourceType: "game_instance",
+          resourceId: input.instanceId,
+          metadata: { reason: "model_unavailable", attempts: input.attempts },
+          succeeded: true,
+        });
+        return {
+          ...summarize(instance),
+          status: "paused" as const,
+          sequence: applied.lastSequence,
+        };
+      });
     },
 
     async submit({ actor, instanceId, idempotencyKey, request }) {
@@ -823,13 +1199,18 @@ export function createMatchService(options: {
     },
 
     async read({ actor, instanceId }) {
-      // The three reads stand alone, so they go out together: a page that everyone polls is three
-      // round trips either way, and one round trip of latency is what a poller feels.
-      const [instance, seats, rows] = await Promise.all([
+      // The reads stand alone, so they go out together: a page that everyone polls is four round
+      // trips either way, and one round trip of latency is what a poller feels.
+      const [instance, seats, rows, openQuestion] = await Promise.all([
         getGameInstance(db, instanceId),
         listGameParticipants(db, instanceId),
         listGameEvents(db, instanceId),
+        findOpenTakeoverRequest(db, instanceId),
       ]);
+      // Reading is how the platform knows anybody is there; the write is throttled per match below.
+      if (instance !== undefined && shouldMarkViewed(instanceId)) {
+        void markInstanceViewed(db, instanceId).catch(() => undefined);
+      }
       if (!instance) throw new AppError(404, "MATCH_NOT_FOUND", "No such match");
       const game = requireGame(instance.game_id);
       // Any signed-in account may watch any match; holding a seat is what changes the view.
@@ -868,6 +1249,24 @@ export function createMatchService(options: {
           ...(action.args ? { args: { ...action.args } } : {}),
           ...(action.audience ? { audience: action.audience } : {}),
         })),
+        takeover:
+          openQuestion === undefined
+            ? null
+            : {
+                requestId: openQuestion.id,
+                seatKey:
+                  seats.find((seat) => seat.id === openQuestion.participant_id)?.participant_key ??
+                  null,
+                audience: openQuestion.audience,
+                status: openQuestion.status as "pending" | "accepted",
+                deadlineAt: openQuestion.deadline_at.toISOString(),
+                canDecide:
+                  openQuestion.status === "pending" &&
+                  (openQuestion.audience === "spectators" ||
+                    seats.some(
+                      (seat) => seat.actor_user_id === actor.userId && seat.control === "human",
+                    )),
+              },
       };
     },
   };

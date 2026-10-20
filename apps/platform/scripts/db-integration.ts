@@ -53,6 +53,8 @@ let lifecycleMatchId: string | null = null;
 let publishedMatchId: string | null = null;
 let generatedMatchId: string | null = null;
 let expiredMatchId: string | null = null;
+let takeoverMatchId: string | null = null;
+let unansweredMatchId: string | null = null;
 let contendedMatchId: string | null = null;
 let roomIdValue: string | null = null;
 
@@ -589,7 +591,10 @@ try {
     };
   }
 
-  function runnerWith(client: { call(): Promise<ModelCallOutput> }) {
+  function runnerWith(
+    client: { call(): Promise<ModelCallOutput> },
+    backoffMs: readonly number[] = [0, 0, 0, 0],
+  ) {
     return createAiSeatRunner({
       db,
       registry: createBuiltInRegistry(),
@@ -597,6 +602,7 @@ try {
       credentialKey: parseCredentialKey(INTEGRATION_KEY, 1),
       client,
       logger: { info: () => {} },
+      backoffMs,
     });
   }
 
@@ -642,7 +648,28 @@ try {
   assert.equal(failure?.type, "aiFailed");
   assert.equal(failure?.payload["code"], "TOKEN_BUDGET_EXHAUSTED");
 
-  // 3) A match that is no longer running is not scanned at all.
+  // 3) A provider that never answers: five attempts, then the match is paused where it stands.
+  const broken = { calls: 0 };
+  const brokenTurn = await runnerWith({
+    async call(): Promise<ModelCallOutput> {
+      broken.calls += 1;
+      throw new Error("provider is down");
+    },
+  }).runOnce({ limit: 5 });
+  assert.equal(brokenTurn.failures, 1);
+  assert.equal(broken.calls, 5, "five attempts before giving up");
+  const pausedMatch = await getGameInstance(db, aiMatchId);
+  assert.equal(pausedMatch?.status, "paused", "the match stops instead of being spoiled");
+  const pausedRead = await matchService.read({ actor, instanceId: aiMatchId });
+  const unavailable = pausedRead.record.at(-1);
+  assert.equal(unavailable?.type, "aiFailed");
+  assert.equal(unavailable?.payload["code"], "MODEL_UNAVAILABLE");
+  assert.equal(unavailable?.payload["attempts"], 5);
+  // Progress is kept: the waiting point is the one the seat never answered.
+  assert.deepEqual(pausedRead.summary.stepId, pausedRead.record.at(-1)?.stepId);
+  assert.ok((pausedRead.waiting?.participantIds ?? []).length > 0, "somebody is still being waited on");
+
+  // 4) A match that is no longer running is not scanned at all.
   await setInstanceStatus(db, aiMatchId, "completed");
   const idle = await runnerWith(scriptedClient([answer({})]).client).runOnce({ limit: 1 });
   assert.deepEqual(idle, { turns: 0, failures: 0 });
@@ -708,32 +735,153 @@ try {
     },
   });
   expiredMatchId = stale.instanceId;
-  // Nobody has touched it for an hour: the state's own waiting list is unchanged, only the clock.
+  // Nobody has touched it for an hour: the seat that was asked never answered.
   await db
     .updateTable("game_instances")
     .set({ updated_at: new Date(Date.now() - 60 * 60 * 1000) })
     .where("id", "=", stale.instanceId)
     .execute();
-  const swept = await matchService.expireIdle({ idleMs: 60_000 });
-  assert.ok(swept.expired.includes(stale.instanceId), "an hour of silence ends the match");
-  assert.ok(!swept.expired.includes(aiMatchId), "a match that is already over is left alone");
+  const swept = await matchService.sweepTurns({
+    turnTimeoutMs: 60_000,
+    responseMs: 30_000,
+    viewerFreshnessMs: 60_000,
+  });
+  assert.ok(swept.asked.includes(stale.instanceId), "a late seat puts a question to the table");
 
-  const staleRead = await matchService.read({ actor, instanceId: stale.instanceId });
-  assert.equal(staleRead.summary.status, "cancelled");
-  const timeoutRow = staleRead.record.at(-1);
-  assert.equal(timeoutRow?.type, "timerExpired");
-  assert.equal(timeoutRow?.payload["idleMs"], 60_000);
-  assert.deepEqual(
-    timeoutRow?.payload["waiting"],
-    [staleRead.seats[0]?.participantId],
-    "the row names the seat that never answered",
-  );
-  const audit = await db
-    .selectFrom("audit_logs")
-    .select(["action", "actor_user_id"])
-    .where("resource_id", "=", stale.instanceId)
+  const asked = await matchService.read({ actor, instanceId: stale.instanceId });
+  assert.equal(asked.takeover?.audience, "players", "the people at the table are asked");
+  assert.equal(asked.takeover?.seatKey, "p1");
+  assert.equal(asked.takeover?.canDecide, true, "the seat's own holder may answer");
+  const requestId = asked.takeover?.requestId ?? "";
+  assert.notEqual(requestId, "");
+
+  // One refusal ends the match there and then.
+  const refusal = await matchService.decideTakeover({
+    actor,
+    instanceId: stale.instanceId,
+    requestId,
+    decision: "reject",
+  });
+  assert.equal(refusal.outcome, "rejected");
+  const afterRefusal = await matchService.read({ actor, instanceId: stale.instanceId });
+  assert.equal(afterRefusal.summary.status, "cancelled");
+  assert.equal(afterRefusal.takeover, null, "the question is gone with the match");
+  const refusalRow = afterRefusal.record.at(-1);
+  assert.equal(refusalRow?.type, "takeoverDecided");
+  assert.equal(refusalRow?.payload["outcome"], "rejected");
+  assert.equal(refusalRow?.participantId, asked.seats[0]?.participantId ?? null);
+
+  // Accepted, then the window closes: the seat changes hands and the record says whose it was.
+  const late = await matchService.create({
+    actor,
+    request: {
+      gameId: "undercover",
+      variables: { civilianWord: "咖啡", undercoverWord: "茶" },
+      seats: [
+        { key: "p1", control: "human" },
+        { key: "p2", control: "ai" },
+        { key: "p3", control: "ai" },
+        { key: "p4", control: "ai" },
+      ],
+    },
+  });
+  takeoverMatchId = late.instanceId;
+  await db
+    .updateTable("game_instances")
+    .set({ updated_at: new Date(Date.now() - 60 * 60 * 1000) })
+    .where("id", "=", late.instanceId)
     .execute();
-  assert.deepEqual(audit, [{ action: "match.expired", actor_user_id: null }]);
+  const askedAgain = await matchService.sweepTurns({
+    turnTimeoutMs: 60_000,
+    responseMs: 30_000,
+    viewerFreshnessMs: 60_000,
+  });
+  assert.ok(askedAgain.asked.includes(late.instanceId));
+  const lateRead = await matchService.read({ actor, instanceId: late.instanceId });
+  await matchService.decideTakeover({
+    actor,
+    instanceId: late.instanceId,
+    requestId: lateRead.takeover?.requestId ?? "",
+    decision: "accept",
+  });
+  assert.equal(
+    (await matchService.read({ actor, instanceId: late.instanceId })).takeover?.status,
+    "accepted",
+    "accepting does not end the window: anybody may still object",
+  );
+  await db
+    .updateTable("seat_takeover_requests")
+    .set({ deadline_at: new Date(Date.now() - 1_000) })
+    .where("instance_id", "=", late.instanceId)
+    .execute();
+  const applied = await matchService.sweepTurns({
+    turnTimeoutMs: 60_000,
+    responseMs: 30_000,
+    viewerFreshnessMs: 60_000,
+  });
+  assert.ok(applied.takenOver.includes(late.instanceId), "the seat changes hands at the deadline");
+
+  const afterTakeover = await matchService.read({ actor, instanceId: late.instanceId });
+  assert.equal(afterTakeover.seats[0]?.control, "ai", "an AI holds the seat now");
+  assert.equal(afterTakeover.seats[0]?.actorUserId, null, "the account stepped back to watching");
+  assert.notEqual(afterTakeover.seats[0]?.persona, null, "the new holder was dealt a persona");
+  const handedRow = afterTakeover.record.at(-1);
+  assert.equal(handedRow?.type, "takeoverDecided");
+  assert.equal(handedRow?.payload["outcome"], "applied");
+  // The state carries the handover too: the rules read the same table the database does.
+  const handedInstance = await getGameInstance(db, late.instanceId);
+  const handedState = handedInstance?.state_json as
+    | { participants: Array<{ participantId: string; control: string }> }
+    | undefined;
+  assert.equal(handedState?.participants[0]?.control, "ai");
+
+  // Nobody answers within the window: the match ends and the question goes with it.
+  const abandoned = await matchService.create({
+    actor,
+    request: {
+      gameId: "undercover",
+      variables: { civilianWord: "咖啡", undercoverWord: "茶" },
+      seats: [
+        { key: "p1", control: "human" },
+        { key: "p2", control: "ai" },
+        { key: "p3", control: "ai" },
+        { key: "p4", control: "ai" },
+      ],
+    },
+  });
+  unansweredMatchId = abandoned.instanceId;
+  await db
+    .updateTable("game_instances")
+    .set({ updated_at: new Date(Date.now() - 60 * 60 * 1000) })
+    .where("id", "=", abandoned.instanceId)
+    .execute();
+  await matchService.sweepTurns({
+    turnTimeoutMs: 60_000,
+    responseMs: 30_000,
+    viewerFreshnessMs: 60_000,
+  });
+  await db
+    .updateTable("seat_takeover_requests")
+    .set({ deadline_at: new Date(Date.now() - 1_000) })
+    .where("instance_id", "=", abandoned.instanceId)
+    .execute();
+  const closed = await matchService.sweepTurns({
+    turnTimeoutMs: 60_000,
+    responseMs: 30_000,
+    viewerFreshnessMs: 60_000,
+  });
+  assert.ok(closed.ended.includes(abandoned.instanceId), "silence ends the match");
+  const afterSilence = await matchService.read({ actor, instanceId: abandoned.instanceId });
+  assert.equal(afterSilence.summary.status, "cancelled");
+  assert.equal(afterSilence.record.at(-1)?.payload["outcome"], "expired");
+  // A closed table must not keep asking: the question row is closed with the match.
+  assert.equal(afterSilence.takeover, null);
+  const staleRequest = await db
+    .selectFrom("seat_takeover_requests")
+    .select("status")
+    .where("instance_id", "=", abandoned.instanceId)
+    .executeTakeFirstOrThrow();
+  assert.equal(staleRequest.status, "expired");
 
   // Personas reach the table as a gender tag and nothing more.
   const published = await matchService.create({
@@ -1148,6 +1296,8 @@ try {
     ...(publishedMatchId === null ? [] : [publishedMatchId]),
     ...(generatedMatchId === null ? [] : [generatedMatchId]),
     ...(expiredMatchId === null ? [] : [expiredMatchId]),
+    ...(takeoverMatchId === null ? [] : [takeoverMatchId]),
+    ...(unansweredMatchId === null ? [] : [unansweredMatchId]),
     ...(contendedMatchId === null ? [] : [contendedMatchId]),
   ];
   await db.deleteFrom("game_instances").where("id", "in", instanceIds).execute();

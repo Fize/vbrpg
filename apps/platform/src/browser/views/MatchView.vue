@@ -70,6 +70,34 @@ const otherPrivateEntries = computed(() =>
 );
 const myPersona = computed(() => mySeat.value?.persona ?? null);
 
+/**
+ * The open takeover question, if one is being asked. A refusal ends the match, so the answer is a
+ * deliberate click: the seat is named, the remaining seconds are shown, and nothing happens by time.
+ */
+const takeover = computed(() => detail.value?.takeover ?? null);
+const nowMs = ref(Date.now());
+const takeoverSeconds = computed(() => {
+  const deadline = takeover.value === null ? 0 : Date.parse(takeover.value.deadlineAt);
+  return Number.isNaN(deadline) ? 0 : Math.max(0, Math.ceil((deadline - nowMs.value) / 1_000));
+});
+const deciding = ref(false);
+const takeoverError = ref<string | null>(null);
+
+async function decide(decision: "accept" | "reject"): Promise<void> {
+  const current = takeover.value;
+  if (current === null || deciding.value) return;
+  deciding.value = true;
+  takeoverError.value = null;
+  try {
+    await api.decideTakeover(instanceId.value, current.requestId, decision);
+    await load();
+  } catch (error) {
+    takeoverError.value = uiErrorMessage(error);
+  } finally {
+    deciding.value = false;
+  }
+}
+
 /** One line per seat: a persona the reader may see, never including MBTI for someone else. */
 function personaLine(persona: MatchSeat["persona"]): string {
   if (persona === null) return "";
@@ -164,6 +192,18 @@ onUnmounted(() => {
   poll = null;
 });
 
+/** The countdown is local: the server owns the deadline, the page only says how long is left. */
+let countdown: ReturnType<typeof setInterval> | null = null;
+onMounted(() => {
+  countdown = setInterval(() => {
+    nowMs.value = Date.now();
+  }, 1_000);
+});
+onUnmounted(() => {
+  if (countdown !== null) clearInterval(countdown);
+  countdown = null;
+});
+
 async function submit(payload: {
   actionId: string;
   values: Record<string, string>;
@@ -219,6 +259,43 @@ async function submit(payload: {
       show-icon
     />
     <p v-if="loadRequestId" class="meta">请求编号 {{ loadRequestId }}</p>
+
+    <el-alert
+      v-if="takeover && takeover.status === 'pending'"
+      class="stack-sm"
+      data-testid="takeover"
+      type="warning"
+      :closable="false"
+      show-icon
+    >
+      <template #title>
+        {{
+          takeover.seatKey === null ? "这张桌子已经没有真人" : `${takeover.seatKey} 一直没有动作`
+        }}，是否交给 AI 接管？
+      </template>
+      <p class="meta" data-testid="takeover-deadline">
+        {{ takeoverSeconds }} 秒内无人应答就结束这局；任何人拒绝，对局立刻结束。
+      </p>
+      <div v-if="takeover.canDecide">
+        <el-button
+          type="primary"
+          size="small"
+          :loading="deciding"
+          data-testid="takeover-accept"
+          @click="decide('accept')"
+          >同意托管</el-button
+        >
+        <el-button
+          size="small"
+          :disabled="deciding"
+          data-testid="takeover-reject"
+          @click="decide('reject')"
+          >拒绝并结束</el-button
+        >
+      </div>
+      <p v-else class="meta">只有这一局的玩家能表态。</p>
+      <p v-if="takeoverError" class="meta" data-testid="takeover-error">{{ takeoverError }}</p>
+    </el-alert>
 
     <div v-if="detail" class="layout">
       <aside class="column col-left">

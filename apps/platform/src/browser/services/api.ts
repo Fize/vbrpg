@@ -351,6 +351,16 @@ export const api = {
     });
   },
 
+  /** The answer to a takeover question; a refusal ends the match, so this is a deliberate action. */
+  decideTakeover(instanceId: string, requestId: string, decision: "accept" | "reject") {
+    return execute<{ outcome: "accepted" | "rejected" }>({
+      method: "POST",
+      path: `/instances/${encodeURIComponent(instanceId)}/takeover`,
+      body: { requestId, decision },
+      csrf: true,
+    });
+  },
+
   submitMatchEvent(
     instanceId: string,
     input: SubmitEventRequest,

@@ -47,6 +47,7 @@ export {
   matchSummarySchema,
   parseAiCallPayload,
   parseCreateMatchRequest,
+  parseDecideTakeoverRequest,
   parseCreateRoomRequest,
   parseGenerateWordPairRequest,
   parseJoinRoomByCodeRequest,

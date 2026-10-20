@@ -6,6 +6,7 @@ import type {
   GameInstancesTable,
   GameParticipantsTable,
   JsonObject,
+  SeatTakeoverRequestsTable,
 } from "./types.js";
 
 export type DbExecutor = Kysely<Database> | Transaction<Database>;
@@ -237,21 +238,6 @@ export async function releaseAiTurn(
  * Matches that have not moved for a while. `updated_at` is bumped on every advance, so an old
  * stamp on an active match means nobody — human or worker — has pushed it forward.
  */
-export async function findIdleInstanceIds(
-  db: DbExecutor,
-  input: { cutoff: Date; limit: number },
-): Promise<string[]> {
-  const rows = await db
-    .selectFrom("game_instances")
-    .select("id")
-    .where("status", "in", ["running", "waiting"])
-    .where("updated_at", "<", input.cutoff)
-    .orderBy("updated_at", "asc")
-    .limit(input.limit)
-    .execute();
-  return rows.map((row) => row.id);
-}
-
 /**
  * Matches where a waiting point still expects an AI seat. The pending list lives in the state, so
  * the filter is a jsonb containment check rather than a scan followed by a filter in JavaScript.
@@ -274,4 +260,184 @@ export async function findReadyAiSeats(
     instanceId: row.instance_id,
     participantId: row.participant_id,
   }));
+}
+
+/**
+ * A read is the only presence signal the platform keeps. It is written on every read of a match and
+ * therefore carries no per-viewer detail: the question it answers is "is anybody watching at all".
+ */
+export async function markInstanceViewed(db: DbExecutor, instanceId: string): Promise<void> {
+  await db
+    .updateTable("game_instances")
+    .set({ last_viewed_at: new Date() })
+    .where("id", "=", instanceId)
+    .execute();
+}
+
+/**
+ * Matches where a human seat is being waited on and the waiting point has not moved for `cutoff`.
+ * A match already being asked about is left out: one question per table.
+ */
+export async function findTurnTimeouts(
+  db: DbExecutor,
+  input: { cutoff: Date; limit: number },
+): Promise<string[]> {
+  const result = await sql<{ id: string }>`
+    select i.id
+    from game_instances i
+    join game_participants p
+      on p.instance_id = i.id
+     and p.control = 'human'
+     and p.status = 'active'
+     and p.actor_user_id is not null
+    where i.status in ('running', 'waiting')
+      and i.state_json -> 'waiting' -> 'participantIds' ? p.id
+      and i.updated_at < ${input.cutoff}
+      and not exists (
+        select 1 from seat_takeover_requests r
+        where r.instance_id = i.id and r.status in ('pending', 'accepted')
+      )
+    group by i.id
+    order by min(i.updated_at) asc
+    limit ${input.limit}
+  `.execute(db);
+  return result.rows.map((row) => row.id);
+}
+
+/**
+ * Matches with no human seat left that have not moved: there is nobody at the table to play for.
+ * Whether anybody is watching decides between asking the audience and closing the match, so the
+ * read time is returned rather than filtered.
+ */
+export async function findHumanlessMatches(
+  db: DbExecutor,
+  input: { staleCutoff: Date; limit: number },
+): Promise<Array<{ id: string; lastViewedAt: Date | null }>> {
+  const result = await sql<{ id: string; last_viewed_at: Date | null }>`
+    select i.id, i.last_viewed_at
+    from game_instances i
+    where i.status in ('running', 'waiting')
+      and i.updated_at < ${input.staleCutoff}
+      and not exists (
+        select 1 from game_participants p
+        where p.instance_id = i.id and p.control = 'human'
+      )
+    order by i.updated_at asc
+    limit ${input.limit}
+  `.execute(db);
+  return result.rows.map((row) => ({ id: row.id, lastViewedAt: row.last_viewed_at }));
+}
+
+/** The humans who still hold a seat, eliminated or not: they are still playing this match. */
+export async function findHumanSeatHolderIds(
+  db: DbExecutor,
+  instanceId: string,
+): Promise<string[]> {
+  const rows = await db
+    .selectFrom("game_participants")
+    .select("actor_user_id")
+    .where("instance_id", "=", instanceId)
+    .where("control", "=", "human")
+    .where("actor_user_id", "is not", null)
+    .execute();
+  return rows.map((row) => row.actor_user_id).filter((userId): userId is string => userId !== null);
+}
+
+/** `false` means an open question already exists for this match; the index enforces it. */
+export async function createTakeoverRequest(
+  db: DbExecutor,
+  row: Insertable<SeatTakeoverRequestsTable>,
+): Promise<boolean> {
+  const result = await db
+    .insertInto("seat_takeover_requests")
+    .values(row)
+    .onConflict((conflict) => conflict.doNothing())
+    .executeTakeFirst();
+  return Number(result.numInsertedOrUpdatedRows ?? 0) > 0;
+}
+
+export async function findTakeoverRequest(
+  db: DbExecutor,
+  requestId: string,
+): Promise<Selectable<SeatTakeoverRequestsTable> | undefined> {
+  return db
+    .selectFrom("seat_takeover_requests")
+    .selectAll()
+    .where("id", "=", requestId)
+    .executeTakeFirst();
+}
+
+export async function findOpenTakeoverRequest(
+  db: DbExecutor,
+  instanceId: string,
+): Promise<Selectable<SeatTakeoverRequestsTable> | undefined> {
+  return db
+    .selectFrom("seat_takeover_requests")
+    .selectAll()
+    .where("instance_id", "=", instanceId)
+    .where("status", "in", ["pending", "accepted"])
+    .executeTakeFirst();
+}
+
+export async function findDueTakeoverRequests(
+  db: DbExecutor,
+  input: { now: Date; limit: number },
+): Promise<Array<Selectable<SeatTakeoverRequestsTable>>> {
+  return db
+    .selectFrom("seat_takeover_requests")
+    .selectAll()
+    .where("status", "in", ["pending", "accepted"])
+    .where("deadline_at", "<=", input.now)
+    .orderBy("deadline_at", "asc")
+    .limit(input.limit)
+    .execute();
+}
+
+/** First write wins: a second answer to the same question changes nothing. */
+export async function recordTakeoverAnswer(
+  db: DbExecutor,
+  input: {
+    requestId: string;
+    accepted: boolean;
+    userId: string;
+    decidedAt: Date;
+  },
+): Promise<boolean> {
+  const result = await db
+    .updateTable("seat_takeover_requests")
+    .set(
+      input.accepted
+        ? { status: "accepted", accepted_by_user_id: input.userId, decided_at: input.decidedAt }
+        : { status: "rejected", rejected_by_user_id: input.userId, decided_at: input.decidedAt },
+    )
+    .where("id", "=", input.requestId)
+    .where("status", "=", "pending")
+    .executeTakeFirst();
+  return Number(result.numUpdatedRows ?? 0) > 0;
+}
+
+export async function closeTakeoverRequest(
+  db: DbExecutor,
+  input: { requestId: string; status: "applied" | "expired"; decidedAt: Date },
+): Promise<void> {
+  await db
+    .updateTable("seat_takeover_requests")
+    .set({ status: input.status, decided_at: input.decidedAt })
+    .where("id", "=", input.requestId)
+    // A question somebody already answered keeps its answer; only an open one is closed here.
+    .where("status", "in", ["pending", "accepted"])
+    .execute();
+}
+
+/** The seat changes hands: a fresh AI holds it, and the account that had it steps back to watching. */
+export async function handSeatToAi(
+  db: DbExecutor,
+  input: { instanceId: string; participantId: string; persona: JsonObject },
+): Promise<void> {
+  await db
+    .updateTable("game_participants")
+    .set({ control: "ai", actor_user_id: null, persona: input.persona })
+    .where("instance_id", "=", input.instanceId)
+    .where("id", "=", input.participantId)
+    .execute();
 }

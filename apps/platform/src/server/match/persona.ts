@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { seededIndex } from "../game/seeded.js";
 
 /**
@@ -169,4 +170,12 @@ export function publicPersona(persona: Persona | null): VisiblePersona | null {
     personality: row["personality"] as string,
     style: row["style"] as string,
   };
+}
+
+/**
+ * A seat that changes hands gets a fresh voice. Dealing from a random seed keeps one rule intact:
+ * the persona says nothing about who is at the table, only how this seat talks.
+ */
+export function randomPersona(): Persona {
+  return dealPersonas(randomUUID(), 1)[0] as Persona;
 }

@@ -16,9 +16,14 @@ import { createWorker } from "./worker.js";
 
 type Role = "api" | "worker" | "both";
 
-/** How long a match may sit without an advance before the platform ends it. */
-function idleTimeoutMs(): number {
-  return Number(process.env.MATCH_IDLE_TIMEOUT_MS ?? 1_800_000);
+/** How long a human seat may sit on its turn, how long the table has to answer, and what counts as
+ * somebody watching. All three are the same clock read from different ends. */
+function turnClock() {
+  return {
+    turnTimeoutMs: Number(process.env.MATCH_TURN_TIMEOUT_MS ?? 600_000),
+    responseMs: Number(process.env.MATCH_TAKEOVER_RESPONSE_MS ?? 30_000),
+    viewerFreshnessMs: Number(process.env.MATCH_VIEWER_FRESHNESS_MS ?? 600_000),
+  };
 }
 
 /** One package, one image, two roles: `--role=api|worker|both`, default api. */
@@ -138,7 +143,7 @@ async function startWorker(databaseUrl: string | undefined): Promise<void> {
   }
   const matchService = createMatchService({ db, registry });
   const workerId = process.env.WORKER_ID ?? `worker-${process.pid}`;
-  const idleMs = idleTimeoutMs();
+  const clock = turnClock();
   const runner = createAiSeatRunner({
     db,
     registry,
@@ -169,11 +174,15 @@ async function startWorker(databaseUrl: string | undefined): Promise<void> {
       console.error({ err: error }, "worker poll failed");
     }
     try {
-      // A match nobody pushes forward is over: the rules never see a clock, so the platform ends it.
-      const { expired } = await matchService.expireIdle({ idleMs });
-      if (expired.length > 0) console.warn({ expired, idleMs }, "idle matches cancelled");
+      // The rules never see a clock: the platform asks about late seats, and closes what nobody wants.
+      const sweep = await matchService.sweepTurns(clock);
+      if (sweep.asked.length > 0) console.warn({ asked: sweep.asked }, "takeover questions opened");
+      if (sweep.takenOver.length > 0)
+        console.warn({ takenOver: sweep.takenOver }, "seat handed to an ai");
+      if (sweep.ended.length > 0)
+        console.warn({ ended: sweep.ended }, "matches closed by the turn clock");
     } catch (error) {
-      console.error({ err: error }, "idle sweep failed");
+      console.error({ err: error }, "turn sweep failed");
     }
     if (!running) break;
     await new Promise((done) => setTimeout(done, worker.config.pollIntervalMs));

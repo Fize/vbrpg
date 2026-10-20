@@ -2,6 +2,7 @@ import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import {
   parseCreateMatchRequest,
+  parseDecideTakeoverRequest,
   parseSubmitEventRequest,
   parseUpdateMatchStatusRequest,
 } from "../../shared/index.js";
@@ -67,6 +68,18 @@ export async function registerMatchRoutes(
   app.get("/v1/instances/:instanceId", { preHandler: readOnly }, async (request) => {
     const { instanceId } = instanceParamSchema.parse(request.params);
     return matchService.read({ actor: actorOf(request), instanceId });
+  });
+
+  // The answer to a takeover question: first write wins, and a refusal ends the match.
+  app.post("/v1/instances/:instanceId/takeover", { preHandler: write }, async (request) => {
+    const { instanceId } = instanceParamSchema.parse(request.params);
+    const body = parseDecideTakeoverRequest(request.body);
+    return matchService.decideTakeover({
+      actor: actorOf(request),
+      instanceId,
+      requestId: body.requestId,
+      decision: body.decision,
+    });
   });
 
   // Administrator lifecycle: an audit row and a status change, never a game event.

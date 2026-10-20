@@ -68,6 +68,11 @@ export const platformEventTypes = {
   aiResultReceived: "aiResultReceived",
   aiFailed: "aiFailed",
   timerExpired: "timerExpired",
+  /**
+   * A seat that stopped acting. `outcome` says what the platform did about it: applied (an AI holds
+   * the seat now), rejected or expired (the table said no or said nothing), noAudience (nobody left).
+   */
+  takeoverDecided: "takeoverDecided",
   randomResolved: "randomResolved",
   adminCommandApplied: "adminCommandApplied",
 } as const;
@@ -278,11 +283,36 @@ export const matchDetailSchema = z.object({
   briefing: z.string().nullable(),
   record: z.array(matchRecordRowSchema),
   actions: z.array(gameActionSchema),
+  /**
+   * The open question on this match, if any: a seat stopped acting and the table is being asked
+   * whether an AI may take it over. `canDecide` is the reader's own eligibility, not a hint.
+   */
+  takeover: z
+    .object({
+      requestId: idSchema,
+      seatKey: z.string().nullable(),
+      audience: z.enum(["players", "spectators"]),
+      status: z.enum(["pending", "accepted"]),
+      deadlineAt: z.string(),
+      canDecide: z.boolean(),
+    })
+    .nullable(),
 });
 
 /** Administrator lifecycle only: a match's rules never see these. */
 export const updateMatchStatusRequestSchema = z
   .object({ status: z.enum(["running", "paused", "cancelled"]) })
+  .strict();
+
+/**
+ * The answer to a takeover question. `accept` says an AI may hold the seat once the window closes;
+ * `reject` ends the match immediately, because a table that objects does not get played by a robot.
+ */
+export const decideTakeoverRequestSchema = z
+  .object({
+    requestId: idSchema,
+    decision: z.enum(["accept", "reject"]),
+  })
   .strict();
 
 /** Asking the platform's own model for a word pair: one category in, two words out. */
@@ -390,6 +420,7 @@ export type MatchSeat = z.infer<typeof matchSeatSchema>;
 export type MatchRecordRow = z.infer<typeof matchRecordRowSchema>;
 export type MatchDetail = z.infer<typeof matchDetailSchema>;
 export type UpdateMatchStatusRequest = z.infer<typeof updateMatchStatusRequestSchema>;
+export type DecideTakeoverRequest = z.infer<typeof decideTakeoverRequestSchema>;
 
 export function parseGameEvent(input: unknown): GameEvent {
   return gameEventSchema.parse(input);
@@ -413,6 +444,10 @@ export function parseCreateMatchRequest(input: unknown): CreateMatchRequest {
 
 export function parseSubmitEventRequest(input: unknown): SubmitEventRequest {
   return submitEventRequestSchema.parse(input);
+}
+
+export function parseDecideTakeoverRequest(input: unknown): DecideTakeoverRequest {
+  return decideTakeoverRequestSchema.parse(input);
 }
 
 export function parseUpdateMatchStatusRequest(input: unknown): UpdateMatchStatusRequest {

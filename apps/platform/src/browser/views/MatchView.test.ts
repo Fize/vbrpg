@@ -144,6 +144,7 @@ const detail: MatchDetail = {
       usage: null,
     },
   ],
+  takeover: null,
   actions: [
     {
       name: "seatMessage",
@@ -212,11 +213,13 @@ vi.mock("vue-router", () => ({
 }));
 
 const readMatch = vi.fn(async (_instanceId: string) => current);
+const decideTakeover = vi.fn(async () => ({ outcome: "accepted" as const }));
 vi.mock("../services/api", () => ({
   api: {
     readMatch: (id: string) => readMatch(id),
     submitMatchEvent: vi.fn(),
     setMatchStatus: vi.fn(),
+    decideTakeover: decideTakeover,
   },
   apiRequestId: () => null,
 }));
@@ -253,6 +256,19 @@ const watching: MatchDetail = {
     availableActions: [],
   },
   briefing: null,
+};
+
+/** A seat has stopped acting: the platform is asking this reader whether an AI may take it over. */
+const asked: MatchDetail = {
+  ...detail,
+  takeover: {
+    requestId: "55555555-5555-5555-5555-555555555555",
+    seatKey: "s1",
+    audience: "players",
+    status: "pending",
+    deadlineAt: new Date(Date.now() + 30_000).toISOString(),
+    canDecide: true,
+  },
 };
 
 let current: MatchDetail = detail;
@@ -461,6 +477,29 @@ describe("match room", () => {
     // A seat argument is a picker over this match's seats, not a free-text field.
     expect(dock.findAll(".el-select")).toHaveLength(1);
     expect(dock.find(".el-select").text()).toContain("要投的席位");
+  });
+
+  it("asks the table whether an AI may take over a seat that stopped acting", async () => {
+    current = asked;
+    const wrapper = await render();
+
+    const banner = wrapper.find("[data-testid='takeover']");
+    expect(banner.text()).toContain("s1 一直没有动作");
+    expect(banner.text()).toContain("是否交给 AI 接管");
+    // The window is the server's; the page only says how long is left.
+    expect(wrapper.find("[data-testid='takeover-deadline']").text()).toMatch(/\d+ 秒内无人应答/);
+
+    await wrapper.find("[data-testid='takeover-reject']").trigger("click");
+    await flushPromises();
+    expect(decideTakeover).toHaveBeenCalledWith(instanceId, asked.takeover?.requestId, "reject");
+  });
+
+  it("shows the question to a watcher without the buttons: they were not asked", async () => {
+    current = { ...asked, takeover: { ...asked.takeover!, canDecide: false } };
+    const wrapper = await render();
+
+    expect(wrapper.find("[data-testid='takeover']").text()).toContain("只有这一局的玩家能表态");
+    expect(wrapper.find("[data-testid='takeover-reject']").exists()).toBe(false);
   });
 
   it("keeps a seat's line on the table when it passes a discussion round", async () => {

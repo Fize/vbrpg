@@ -97,6 +97,22 @@ export interface GameInstancesTable {
   /** Lease on the current AI turn: which worker holds it, and until when. */
   ai_claim_until: Date | null;
   ai_claim_worker: string | null;
+  /** Last time somebody read this match; the only presence signal the platform keeps. */
+  last_viewed_at: Date | null;
+}
+
+export interface SeatTakeoverRequestsTable {
+  id: string;
+  instance_id: string;
+  /** Null when the question is about the match rather than one seat. */
+  participant_id: string | null;
+  audience: "players" | "spectators";
+  status: Generated<"pending" | "accepted" | "rejected" | "expired" | "applied">;
+  created_at: Generated<Date>;
+  deadline_at: Date;
+  accepted_by_user_id: string | null;
+  rejected_by_user_id: string | null;
+  decided_at: Date | null;
 }
 
 export interface GameParticipantsTable {
@@ -150,6 +166,7 @@ export interface Database {
   room_members: RoomMembersTable;
   game_instances: GameInstancesTable;
   game_participants: GameParticipantsTable;
+  seat_takeover_requests: SeatTakeoverRequestsTable;
   game_events: GameEventsTable;
   audit_logs: AuditLogsTable;
 }
