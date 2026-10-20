@@ -188,12 +188,24 @@ function countSpeak(
 }
 
 /**
- * The description phase runs in a fixed order: only the next seat in line is asked, so nobody can
- * jump the queue and no seat is asked for a line it already gave.
+ * Turns run in a fixed order: only the next seat in line is asked, so nobody can jump the queue, no
+ * seat is asked for a line it already gave, and everyone's ten minutes is their own.
  */
 function describeWaiting(alive: string[], spoken: string[]): GameState["waiting"] {
   const next = alive.find((seat) => !spoken.includes(seat));
   return waitingFor("describe", next === undefined ? alive : [next]);
+}
+
+/** A discussion round asks one seat at a time; `discussed` is who already spoke this round. */
+function discussWaiting(alive: string[], discussed: string[]): GameState["waiting"] {
+  const next = alive.find((seat) => !discussed.includes(seat));
+  return waitingFor("discuss", next === undefined ? alive : [next]);
+}
+
+/** The vote goes in table order too: one seat is asked, then the next, until every alive seat voted. */
+function voteWaiting(alive: string[], votes: Record<string, string>): GameState["waiting"] {
+  const next = alive.find((seat) => votes[seat] === undefined);
+  return waitingFor("vote", next === undefined ? alive : [next]);
 }
 
 function withStatus(participants: Participant[], eliminated: string | null): Participant[] {
@@ -380,7 +392,7 @@ export const undercover: GameModule = {
             state: {
               ...state,
               stepId: "discuss",
-              waiting: waitingFor("discuss", variables.alive),
+              waiting: discussWaiting(variables.alive, []),
               variables: {
                 ...state.variables,
                 spoken,
@@ -424,7 +436,7 @@ export const undercover: GameModule = {
           state: {
             ...state,
             stepId: "discuss",
-            waiting: waitingFor("discuss", variables.alive),
+            waiting: discussWaiting(variables.alive, []),
             variables: { ...state.variables, phase: "discuss", discussRound: 1, discussed: [] },
           },
           events: [],
@@ -437,7 +449,7 @@ export const undercover: GameModule = {
         return {
           state: {
             ...state,
-            waiting: waitingFor("discuss", variables.alive),
+            waiting: discussWaiting(variables.alive, []),
             variables: { ...state.variables, discussRound: round + 1, discussed: [] },
           },
           events: [],
@@ -449,7 +461,7 @@ export const undercover: GameModule = {
           state: {
             ...state,
             stepId: "vote",
-            waiting: waitingFor("vote", variables.alive),
+            waiting: voteWaiting(variables.alive, {}),
             variables: { ...state.variables, phase: "vote", votes: {} },
           },
           events: [],
@@ -482,7 +494,7 @@ export const undercover: GameModule = {
             state: {
               ...state,
               variables: { ...state.variables, votes },
-              waiting: waitingFor("vote", pending),
+              waiting: voteWaiting(variables.alive, votes),
             },
             events: [],
           };
@@ -533,7 +545,7 @@ function resolveRound(state: GameState): TransitionResult {
       state: {
         ...state,
         stepId: "vote",
-        waiting: waitingFor("vote", variables.alive),
+        waiting: voteWaiting(variables.alive, {}),
         variables: {
           ...state.variables,
           phase: "vote",
@@ -670,7 +682,7 @@ function advanceDiscussion(state: GameState, discussed: string[]): TransitionRes
       state: {
         ...state,
         variables: { ...state.variables, discussed },
-        waiting: waitingFor("discuss", pending),
+        waiting: discussWaiting(variables.alive, discussed),
       },
       events: [],
     };
@@ -680,7 +692,7 @@ function advanceDiscussion(state: GameState, discussed: string[]): TransitionRes
     return {
       state: {
         ...state,
-        waiting: waitingFor("discuss", variables.alive),
+        waiting: discussWaiting(variables.alive, []),
         variables: {
           ...state.variables,
           discussed: [],
@@ -695,7 +707,7 @@ function advanceDiscussion(state: GameState, discussed: string[]): TransitionRes
     state: {
       ...state,
       stepId: "vote",
-      waiting: waitingFor("vote", variables.alive),
+      waiting: voteWaiting(variables.alive, {}),
       variables: { ...state.variables, phase: "vote", discussed, votes: {} },
     },
     events: [derived(state, "discussionEnded", { rounds: DISCUSSION_ROUNDS })],

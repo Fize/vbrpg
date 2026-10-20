@@ -70,17 +70,20 @@ function describeAll(state: GameState): GameState {
   return current;
 }
 
-/** The table talks through `rounds` discussion rounds; a quiet seat passes instead of speaking. */
+/**
+ * The table talks through `rounds` discussion rounds; a quiet seat passes instead of speaking. One
+ * seat is asked at a time, so a round is finished only when the round counter moves.
+ */
 function discussAll(state: GameState, rounds = 3): GameState {
   let current = state;
-  for (let round = 0; round < rounds; round += 1) {
-    current = apply(
-      current,
-      (current.waiting?.participantIds ?? []).map((seat) => ({
-        type: "skipDiscussion",
-        actor: seat,
-      })),
-    );
+  for (let round = 0; round < rounds && current.stepId === "discuss"; round += 1) {
+    const startedAt = Number(current.variables["discussRound"] ?? 0);
+    for (let guard = 0; current.stepId === "discuss" && guard < 24; guard += 1) {
+      const [next] = current.waiting?.participantIds ?? [];
+      if (next === undefined) break;
+      current = apply(current, [{ type: "skipDiscussion", actor: next }]);
+      if (Number(current.variables["discussRound"] ?? 0) !== startedAt) break;
+    }
   }
   return current;
 }
@@ -170,7 +173,8 @@ describe("undercover rules", () => {
     expect(roundOne.variables["discussRound"]).toBe(2);
     // The round change is a row of its own, and it resets who has been heard.
     expect(roundOne.variables["discussed"]).toEqual([]);
-    expect(roundOne.waiting?.participantIds).toEqual(["p1", "p2", "p3", "p4"]);
+    // Turns are sequential: the new round starts with the first seat again, alone.
+    expect(roundOne.waiting?.participantIds).toEqual(["p1"]);
 
     const lastRound = discussAll(described, 2);
     expect(lastRound.variables["discussRound"]).toBe(3);
@@ -178,6 +182,18 @@ describe("undercover rules", () => {
     expect(voted.stepId).toBe("vote");
     expect(voted.variables["phase"]).toBe("vote");
     expect(voted.waiting?.actions).toEqual(["vote"]);
+  });
+
+  it("asks one seat at a time, in table order, for both the discussion and the vote", () => {
+    const described = describeAll(start());
+    expect(described.waiting?.participantIds).toEqual(["p1"]);
+    const secondSeat = apply(described, [{ type: "skipDiscussion", actor: "p1" }]);
+    expect(secondSeat.waiting?.participantIds).toEqual(["p2"]);
+
+    const voting = discussAll(described, 3);
+    expect(voting.waiting?.participantIds).toEqual(["p1"]);
+    const afterFirstVote = apply(voting, [{ type: "vote", actor: "p1", payload: { target: "p2" } }]);
+    expect(afterFirstVote.waiting?.participantIds).toEqual(["p2"]);
   });
 
   it("refuses a second line in the same discussion round and any line after it", () => {
