@@ -105,8 +105,16 @@ export function createRoomService(options: {
   db: Kysely<Database>;
   registry: GameRegistry;
   matchService: MatchService;
+  /** A room changed shape or state: the people looking at it are in this process. */
+  onChanged?: (roomId: string) => void;
 }): RoomService {
   const { db, registry, matchService } = options;
+
+  /** Tell the room's subscribers, then hand the caller the detail it asked for. */
+  function notified(roomId: string, detail: RoomDetail): RoomDetail {
+    options.onChanged?.(roomId);
+    return detail;
+  }
 
   function requireGame(gameId: string): GameModule {
     const game = registry.get(gameId);
@@ -248,7 +256,7 @@ export function createRoomService(options: {
         ready: false,
       });
     });
-    return detailOf({ actor, roomId });
+    return notified(roomId, await detailOf({ actor, roomId }));
   }
 
   return {
@@ -285,7 +293,7 @@ export function createRoomService(options: {
               ready: false,
             });
           });
-          return detailOf({ actor, roomId });
+          return notified(roomId, await detailOf({ actor, roomId }));
         } catch (error) {
           if (!isUniqueViolation(error)) throw error;
         }
@@ -368,7 +376,7 @@ export function createRoomService(options: {
           }
         }
       });
-      return detailOf({ actor, roomId });
+      return notified(roomId, await detailOf({ actor, roomId }));
     },
 
     join: async ({ actor, roomId }) => joinRoom(actor, roomId),
@@ -385,20 +393,21 @@ export function createRoomService(options: {
         throw new AppError(403, "NOT_ROOM_OWNER", "Only the room's owner may close it");
       }
       await setRoomStatus(db, roomId, "cancelled");
-      return detailOf({ actor, roomId });
+      return notified(roomId, await detailOf({ actor, roomId }));
     },
 
     async setReady({ actor, roomId, ready }) {
       await requireRoom(roomId);
       const updated = await setRoomMemberReady(db, { roomId, userId: actor.userId, ready });
       if (!updated) throw new AppError(403, "NOT_SEATED", "Only a seated player can be ready");
-      return detailOf({ actor, roomId });
+      return notified(roomId, await detailOf({ actor, roomId }));
     },
 
     async leave({ actor, roomId }) {
       const room = await requireRoom(roomId);
       await removeRoomMember(db, { roomId, userId: actor.userId });
-      if (room.owner_user_id !== actor.userId) return detailOf({ actor, roomId });
+      if (room.owner_user_id !== actor.userId)
+        return notified(roomId, await detailOf({ actor, roomId }));
 
       const members = await listRoomMembers(db, roomId);
       if (members.length === 0) {
@@ -408,7 +417,7 @@ export function createRoomService(options: {
         const heir = members[0] as { user_id: string };
         await setRoomStatus(db, roomId, room.status, heir.user_id);
       }
-      return detailOf({ actor, roomId });
+      return notified(roomId, await detailOf({ actor, roomId }));
     },
 
     async start({ actor, roomId }) {
@@ -465,6 +474,7 @@ export function createRoomService(options: {
       await updateRoom(db, roomId, { currentInstanceId: summary.instanceId });
       // Ready is a statement about the next match, so starting one clears the table's answers.
       await clearRoomReadiness(db, roomId);
+      options.onChanged?.(roomId);
       return { summary };
     },
 

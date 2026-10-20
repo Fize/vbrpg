@@ -7,9 +7,11 @@ import { registerPlatformAuthRoutes } from "./routes/platform-auth.js";
 import { registerPlatformAdminRoutes } from "./routes/platform-admin.js";
 import { registerMatchRoutes } from "./routes/matches.js";
 import { registerRoomRoutes } from "./routes/rooms.js";
+import { registerLiveRoutes } from "./routes/platform-ws.js";
 import type { MatchService } from "./match/service.js";
 import type { RoomService } from "./room/service.js";
 import type { PlatformStore } from "./store.js";
+import type { LiveHub } from "./ws/hub.js";
 import { createPlatformRequestContext } from "./platform-auth.js";
 
 export interface BuildAppOptions {
@@ -17,6 +19,7 @@ export interface BuildAppOptions {
   platformStore?: PlatformStore;
   matchService?: MatchService;
   roomService?: RoomService;
+  liveHub?: LiveHub;
 }
 
 export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
@@ -81,6 +84,9 @@ export function buildApp(options: BuildAppOptions = {}): FastifyInstance {
     }
     if (options.roomService) {
       void registerRoomRoutes(app, platformContext, options.roomService);
+    }
+    if (options.liveHub) {
+      registerLiveRoutes(app, platformContext, options.liveHub);
     }
   }
   return app;

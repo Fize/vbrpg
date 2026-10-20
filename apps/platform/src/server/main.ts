@@ -12,6 +12,7 @@ import { createMatchService } from "./match/service.js";
 import { createRoomService } from "./room/service.js";
 import { createWordPairGenerator } from "./llm/word-pair.js";
 import { createAiSeatRunner } from "./match/ai-seat.js";
+import { createLiveHub } from "./ws/hub.js";
 
 /** How long a human seat may sit on its turn, how long the table has to answer, and what counts as
  * somebody watching. All three are the same clock read from different ends. */
@@ -148,6 +149,7 @@ function startBackgroundLoop(input: {
 function mountedServices(
   db: ReturnType<typeof createDb>,
   config: ReturnType<typeof loadConfig>,
+  on: { matchAdvanced: (instanceId: string) => void; roomChanged: (roomId: string) => void },
 ): {
   registry: ReturnType<typeof createBuiltInRegistry>;
   matchService: ReturnType<typeof createMatchService>;
@@ -159,8 +161,18 @@ function mountedServices(
     registry,
     // The platform's own model, used when a game asks for a category instead of words.
     wordPairs: createWordPairGenerator({ db, credentialKey: config.credentialKey }),
+    onAdvanced: on.matchAdvanced,
   });
-  return { registry, matchService, roomService: createRoomService({ db, registry, matchService }) };
+  return {
+    registry,
+    matchService,
+    roomService: createRoomService({
+      db,
+      registry,
+      matchService,
+      onChanged: on.roomChanged,
+    }),
+  };
 }
 
 async function main(): Promise<void> {
@@ -177,13 +189,33 @@ async function main(): Promise<void> {
     throw new Error("DATABASE_URL is required");
   }
   const db = createDb({ databaseUrl, maxConnections: config.databasePoolMax });
-  const { registry, matchService, roomService } = mountedServices(db, config);
+  // Subscribers live in this process, so the hub needs the services and the services need the hub:
+  // the loaders close over the reference, which is assigned before anything can be subscribed.
+  let services: ReturnType<typeof mountedServices> | null = null;
+  const hub = createLiveHub({
+    loadMatch: ({ actor, instanceId, afterSequence }) => {
+      if (services === null) throw new Error("services are not ready");
+      return services.matchService
+        .read({ actor, instanceId, afterSequence })
+        .then((detail) => ({ sequence: detail.summary.sequence, state: detail }));
+    },
+    loadRoom: ({ actor, roomId }) => {
+      if (services === null) throw new Error("services are not ready");
+      return services.roomService.read({ actor, roomId });
+    },
+  });
+  services = mountedServices(db, config, {
+    matchAdvanced: hub.matchAdvanced,
+    roomChanged: hub.roomChanged,
+  });
+  const { registry, matchService, roomService } = services;
 
   const app = buildApp({
     config,
     platformStore: createPlatformStore(db),
     matchService,
     roomService,
+    liveHub: hub,
   });
 
   // The console is built next to the server code and served by this process: one origin, no proxy,

@@ -1,5 +1,10 @@
 import assert from "node:assert/strict";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
+import WebSocket from "ws";
+import { buildApp } from "../src/server/app.js";
+import { loadConfig } from "../src/server/config.js";
+import { createPlatformStore } from "../src/server/store.js";
+import { createLiveHub } from "../src/server/ws/hub.js";
 import { createBuiltInRegistry } from "../src/server/games/index.js";
 import { createMatchService } from "../src/server/match/service.js";
 import { createRoomService } from "../src/server/room/service.js";
@@ -55,6 +60,8 @@ let generatedMatchId: string | null = null;
 let expiredMatchId: string | null = null;
 let takeoverMatchId: string | null = null;
 let unansweredMatchId: string | null = null;
+let liveMatchId: string | null = null;
+let liveRoomId: string | null = null;
 let contendedMatchId: string | null = null;
 let roomIdValue: string | null = null;
 
@@ -1279,6 +1286,174 @@ try {
   assert.equal(await deleteProvider(db, providerId), true);
   assert.equal(await deleteProvider(db, providerId), false, "a second delete must report nothing");
 
+  // ─── 实时通道：订阅拿到快照，写入后只收到增量；升级要 cookie 与 Origin ─────────────
+  const liveInstance = await matchService.create({
+    actor,
+    request: {
+      gameId: "undercover",
+      variables: { civilianWord: "咖啡", undercoverWord: "茶" },
+      seats: [
+        { key: "p1", control: "human" },
+        { key: "p2", control: "ai" },
+        { key: "p3", control: "ai" },
+        { key: "p4", control: "ai" },
+      ],
+    },
+  });
+  liveMatchId = liveInstance.instanceId;
+
+  const liveHub = createLiveHub({
+    loadMatch: async ({ actor: liveActor, instanceId, afterSequence }) => {
+      const detail = await liveMatchService.read({ actor: liveActor, instanceId, afterSequence });
+      return { sequence: detail.summary.sequence, state: detail };
+    },
+    loadRoom: ({ actor: liveActor, roomId }) => liveRoomService.read({ actor: liveActor, roomId }),
+  });
+  const liveMatchService = createMatchService({
+    db,
+    registry: createBuiltInRegistry(),
+    onAdvanced: liveHub.matchAdvanced,
+  });
+  const liveRoomService = createRoomService({
+    db,
+    registry: createBuiltInRegistry(),
+    matchService: liveMatchService,
+    onChanged: liveHub.roomChanged,
+  });
+
+  // The socket needs a live session: the one from the revocation check above is already dead.
+  const liveToken = `integration-live-${suffix}`;
+  await createAuthSession(db, {
+    id: randomUUID(),
+    userId: platformUserId,
+    tokenHash: createHash("sha256").update(liveToken).digest(),
+    csrfTokenHash: null,
+    idleExpiresAt: new Date(Date.now() + 10 * 60_000),
+    absoluteExpiresAt: new Date(Date.now() + 20 * 60_000),
+  });
+
+  const WEB_ORIGIN = "http://integration.test";
+  const liveApp = buildApp({
+    config: loadConfig({
+      NODE_ENV: "test",
+      TRUSTED_WEB_ORIGINS: WEB_ORIGIN,
+      PLATFORM_CREDENTIAL_KEY: INTEGRATION_KEY,
+      LOG_LEVEL: "error",
+    }),
+    platformStore: createPlatformStore(db),
+    matchService: liveMatchService,
+    roomService: liveRoomService,
+    liveHub,
+  });
+  await liveApp.listen({ host: "127.0.0.1", port: 0 });
+  const address = liveApp.server.address();
+  const port = typeof address === "object" && address !== null ? address.port : 0;
+  assert.ok(port > 0, "the app must listen on a real port");
+
+  const frames: Array<Record<string, unknown>> = [];
+  const connect = (headers: Record<string, string>) =>
+    new Promise<{ socket: WebSocket; state: { closed: number | null } }>((resolve) => {
+      const socket = new WebSocket(`ws://127.0.0.1:${port}/v1/ws`, { headers });
+      const state = { closed: null as number | null };
+      socket.on("message", (raw) => frames.push(JSON.parse(raw.toString()) as Record<string, unknown>));
+      // Either event settles the connect: a refusal can close before the handshake completes.
+      socket.on("close", (code) => {
+        state.closed = code;
+        resolve({ socket, state });
+      });
+      socket.on("open", () => resolve({ socket, state }));
+      socket.on("error", () => undefined);
+    });
+  const settle = () => new Promise((done) => setTimeout(done, 300));
+
+  // No session: the upgrade is refused before anything is registered.
+  const anonymous = await connect({ origin: WEB_ORIGIN });
+  await settle();
+  assert.equal(anonymous.state.closed, 4401, "a socket without a session is refused");
+  anonymous.socket.terminate();
+
+  // Session but a foreign origin: a socket is not covered by CSRF, so Origin is the only defence.
+  const foreign = await connect({ cookie: `vbrpg_session=${liveToken}`, origin: "http://evil.test" });
+  await settle();
+  assert.equal(foreign.state.closed, 4403, "a socket from another origin is refused");
+  foreign.socket.terminate();
+
+  const session = await connect({ cookie: `vbrpg_session=${liveToken}`, origin: WEB_ORIGIN });
+  await settle();
+  const ready = frames.find((frame) => frame["type"] === "ready");
+  assert.ok(ready, "an authenticated socket gets a ready frame");
+  assert.equal(ready?.["v"], 1);
+
+  frames.length = 0;
+  session.socket.send(
+    JSON.stringify({ type: "subscribe", id: "sub-1", topic: { kind: "match", instanceId: liveMatchId } }),
+  );
+  await settle();
+  const acknowledged = frames.find((frame) => frame["type"] === "subscribed");
+  const snapshot = frames.find((frame) => frame["type"] === "match");
+  assert.ok(acknowledged, "the subscription is acknowledged");
+  assert.equal(snapshot?.["from"], 0, "the first frame is a snapshot");
+  assert.equal(
+    (snapshot?.["state"] as { record: unknown[] } | undefined)?.record.length,
+    1,
+    "the snapshot carries the whole record",
+  );
+
+  // A write in this process reaches the subscriber as an increment, not another snapshot.
+  frames.length = 0;
+  await liveMatchService.submit({
+    actor,
+    instanceId: liveMatchId,
+    idempotencyKey: `live-${randomUUID()}`,
+    request: { type: "seatMessage", participantKey: "p1", payload: { text: "实时通道也说一句" } },
+  });
+  await settle();
+  const pushed = frames.find((frame) => frame["type"] === "match") as
+    | { from: number; sequence: number; state: { record: Array<{ type: string }> } }
+    | undefined;
+  assert.ok(pushed, "the write is pushed to the subscriber");
+  assert.equal(pushed?.from, snapshot?.["sequence"], "the increment starts where the snapshot ended");
+  assert.deepEqual(
+    pushed?.state.record.map((row) => row.type),
+    ["seatMessage"],
+    "only the new row travels",
+  );
+
+  // Rooms travel the same way, as a whole detail.
+  frames.length = 0;
+  const liveRoom = await liveRoomService.create({
+    actor,
+    request: {
+      gameId: "undercover",
+      seats: [
+        { key: "s1", control: "human" },
+        { key: "s2", control: "ai" },
+        { key: "s3", control: "ai" },
+        { key: "s4", control: "ai" },
+      ],
+    },
+  });
+  liveRoomId = liveRoom.roomId;
+  session.socket.send(
+    JSON.stringify({ type: "subscribe", id: "sub-2", topic: { kind: "room", roomId: liveRoom.roomId } }),
+  );
+  await settle();
+  frames.length = 0;
+  await liveRoomService.setReady({ actor, roomId: liveRoom.roomId, ready: true });
+  await settle();
+  const roomFrame = frames.find((frame) => frame["type"] === "room") as
+    | { state: { seatPlan: Array<{ key: string; ready: boolean }> } }
+    | undefined;
+  assert.ok(roomFrame, "a room change is pushed");
+  assert.equal(
+    roomFrame?.state.seatPlan.find((seat) => seat.key === "s1")?.ready,
+    true,
+    "the pushed room says who is ready",
+  );
+
+  session.socket.close();
+  await liveApp.close();
+
   console.log("Database integration test passed");
 } finally {
   await db.deleteFrom("provider_models").where("provider_id", "=", providerId).execute();
@@ -1298,9 +1473,14 @@ try {
     ...(expiredMatchId === null ? [] : [expiredMatchId]),
     ...(takeoverMatchId === null ? [] : [takeoverMatchId]),
     ...(unansweredMatchId === null ? [] : [unansweredMatchId]),
+    ...(liveMatchId === null ? [] : [liveMatchId]),
     ...(contendedMatchId === null ? [] : [contendedMatchId]),
   ];
   await db.deleteFrom("game_instances").where("id", "in", instanceIds).execute();
+  if (liveRoomId !== null) {
+    await db.deleteFrom("room_members").where("room_id", "=", liveRoomId).execute();
+    await db.deleteFrom("rooms").where("id", "=", liveRoomId).execute();
+  }
   if (roomIdValue !== null) {
     // Instances point at their room and the room points at its current instance: break both links
     // before either row goes away.

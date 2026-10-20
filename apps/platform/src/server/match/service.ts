@@ -6,6 +6,7 @@ import type {
   GameCatalogueEntry,
   GameEvent,
   GameState,
+  GameVocabulary,
   MatchRecordRow,
   MatchSeat,
   MatchSummary,
@@ -204,8 +205,9 @@ export interface MatchService {
     idempotencyKey: string;
     request: SubmitEventRequest;
   }): Promise<{ replayed: boolean; summary: MatchSummary; view: PlayerView }>;
-  read(input: { actor: MatchActor; instanceId: string }): Promise<{
+  read(input: { actor: MatchActor; instanceId: string; afterSequence?: number }): Promise<{
     summary: MatchSummary;
+    game: GameVocabulary;
     seats: MatchSeat[];
     waiting: GameState["waiting"];
     view: PlayerView;
@@ -224,8 +226,32 @@ export function createMatchService(options: {
   registry: GameRegistry;
   /** Present when this deployment has a model to configure; absent in tests that supply words. */
   wordPairs?: WordPairGenerator;
+  /**
+   * Called after a write has committed. Live subscribers are in this process, so telling them is a
+   * call, not a broadcast — and it has to happen after the commit, or they would read old state.
+   */
+  onAdvanced?: (instanceId: string) => void;
 }): MatchService {
   const { db, registry } = options;
+
+  /** Notify subscribers once the transaction is durable. */
+  function advanced(instanceId: string): void {
+    options.onAdvanced?.(instanceId);
+  }
+
+  /**
+   * Every write goes through here: run it in one transaction, then tell the live subscribers. The
+   * order matters — telling them inside the transaction would hand them a state that is not yet
+   * committed, and nobody would correct it afterwards.
+   */
+  async function writeTransaction<T>(
+    instanceId: string,
+    run: (transaction: Transaction<Database>) => Promise<T>,
+  ): Promise<T> {
+    const result = await db.transaction().execute(run);
+    advanced(instanceId);
+    return result;
+  }
 
   /** What a game's setup says about where its word pair comes from, if it asks for one at all. */
   interface PairSetup {
@@ -646,7 +672,7 @@ export function createMatchService(options: {
         randomSeed,
       });
 
-      return db.transaction().execute(async (transaction) => {
+      return writeTransaction(instanceId, async (transaction) => {
         const planned = await Promise.all(
           request.seats.map(async (seat, index) => {
             let actorUserId: string | null = null;
@@ -791,7 +817,7 @@ export function createMatchService(options: {
           "Only administrators may change a match lifecycle",
         );
       }
-      return db.transaction().execute(async (transaction) => {
+      return writeTransaction(instanceId, async (transaction) => {
         const instance = await lockGameInstance(transaction, instanceId);
         if (!instance) throw new AppError(404, "MATCH_NOT_FOUND", "No such match");
         const isActive = ACTIVE_STATUSES.includes(instance.status);
@@ -828,7 +854,7 @@ export function createMatchService(options: {
     },
 
     async recordTurn(input) {
-      return db.transaction().execute(async (transaction) => {
+      return writeTransaction(input.instanceId, async (transaction) => {
         const instance = await lockGameInstance(transaction, input.instanceId);
         if (!instance) throw new AppError(404, "MATCH_NOT_FOUND", "No such match");
         const game = requireGame(instance.game_id);
@@ -930,7 +956,7 @@ export function createMatchService(options: {
     },
 
     async recordFailure(input) {
-      return db.transaction().execute(async (transaction) => {
+      return writeTransaction(input.instanceId, async (transaction) => {
         const instance = await lockGameInstance(transaction, input.instanceId);
         if (!instance) throw new AppError(404, "MATCH_NOT_FOUND", "No such match");
         const game = requireGame(instance.game_id);
@@ -979,7 +1005,7 @@ export function createMatchService(options: {
       // Questions whose window has closed: applied if somebody said yes and nobody objected, closed
       // otherwise. Silence counts as no answer, not as consent.
       for (const request of await findDueTakeoverRequests(db, { now, limit: batch })) {
-        const resolved = await db.transaction().execute(async (transaction) => {
+        const resolved = await writeTransaction(request.instance_id, async (transaction) => {
           if (request.accepted_by_user_id === null) {
             const closed = await endMatch(transaction, {
               instanceId: request.instance_id,
@@ -998,7 +1024,7 @@ export function createMatchService(options: {
       // Human seats that have sat on their turn for too long.
       const turnCutoff = new Date(now.getTime() - turnTimeoutMs);
       for (const instanceId of await findTurnTimeouts(db, { cutoff: turnCutoff, limit: batch })) {
-        const outcome = await db.transaction().execute(async (transaction) => {
+        const outcome = await writeTransaction(instanceId, async (transaction) => {
           const instance = await lockGameInstance(transaction, instanceId);
           // Somebody may have moved it since the scan; a match that moved is not late.
           if (!instance || !ACTIVE_STATUSES.includes(instance.status)) return "none";
@@ -1012,7 +1038,7 @@ export function createMatchService(options: {
       // Matches with no human seat left and no movement: play for the audience, or not at all.
       const staleCutoff = new Date(now.getTime() - viewerFreshnessMs);
       for (const match of await findHumanlessMatches(db, { staleCutoff, limit: batch })) {
-        const outcome = await db.transaction().execute(async (transaction) => {
+        const outcome = await writeTransaction(match.id, async (transaction) => {
           const instance = await lockGameInstance(transaction, match.id);
           if (!instance || !ACTIVE_STATUSES.includes(instance.status)) return "none";
           return openAudienceQuestion(transaction, {
@@ -1031,7 +1057,7 @@ export function createMatchService(options: {
     },
 
     async decideTakeover({ actor, instanceId, requestId, decision }) {
-      return db.transaction().execute(async (transaction) => {
+      return writeTransaction(instanceId, async (transaction) => {
         const request = await findTakeoverRequest(transaction, requestId);
         if (!request || request.instance_id !== instanceId) {
           throw new AppError(404, "TAKEOVER_NOT_FOUND", "No such takeover question");
@@ -1069,7 +1095,7 @@ export function createMatchService(options: {
     },
 
     async pauseForModelFailure(input) {
-      return db.transaction().execute(async (transaction) => {
+      return writeTransaction(input.instanceId, async (transaction) => {
         const instance = await lockGameInstance(transaction, input.instanceId);
         if (!instance) throw new AppError(404, "MATCH_NOT_FOUND", "No such match");
         if (!ACTIVE_STATUSES.includes(instance.status)) return summarize(instance);
@@ -1124,7 +1150,7 @@ export function createMatchService(options: {
         throw new AppError(400, "IDEMPOTENCY_KEY_REQUIRED", "Idempotency-Key must not be empty");
       }
 
-      return db.transaction().execute(async (transaction) => {
+      return writeTransaction(instanceId, async (transaction) => {
         const instance = await lockGameInstance(transaction, instanceId);
         if (!instance) throw new AppError(404, "MATCH_NOT_FOUND", "No such match");
         const game = requireGame(instance.game_id);
@@ -1198,13 +1224,13 @@ export function createMatchService(options: {
       });
     },
 
-    async read({ actor, instanceId }) {
+    async read({ actor, instanceId, afterSequence = 0 }) {
       // The reads stand alone, so they go out together: a page that everyone polls is four round
       // trips either way, and one round trip of latency is what a poller feels.
       const [instance, seats, rows, openQuestion] = await Promise.all([
         getGameInstance(db, instanceId),
         listGameParticipants(db, instanceId),
-        listGameEvents(db, instanceId),
+        listGameEvents(db, instanceId, afterSequence),
         findOpenTakeoverRequest(db, instanceId),
       ]);
       // Reading is how the platform knows anybody is there; the write is throttled per match below.

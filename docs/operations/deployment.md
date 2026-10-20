@@ -17,6 +17,10 @@ node apps/platform/dist/server/main.js     # HTTP + 控制台 + 对局推进，�
 - 对局推进是同一个进程里的一个循环：扫 `status in ('running','waiting')` 且
   `waiting.participantIds` 包含某 AI 席位的对局，按实例行锁逐个推进；顺带跑回合时钟。
   它和 HTTP 同进程是刻意的——哪一局推进了，这一局的订阅者就在手边，不需要跨进程广播。
+- 实时通道在同一条路径上：`GET /v1/ws`（WebSocket，同源）。反向代理必须转发 `Upgrade`，
+  例如 nginx 需要 `proxy_http_version 1.1`、`proxy_set_header Upgrade $http_upgrade`、
+  `proxy_set_header Connection "upgrade"`；vite 开发服务器已在 `vite.config.ts` 里开了 `ws: true`。
+  协议见 `docs/api/ws-protocol.md`。
 - 曾经有过 `--role=api|worker` 的拆法（后台循环独立于请求量、可单独重启与扩容）。代价是每次推进都要
   跨进程通知，而收益对一个个人产品不成立，所以撤掉了：现在跑一个进程就够。真需要把 AI 吞吐独立扩时
   再拆，届时补一条 `LISTEN/NOTIFY` 做广播。

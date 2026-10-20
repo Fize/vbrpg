@@ -136,3 +136,23 @@ export type {
   UpdateProviderModelRequest,
   UpdateProviderRequest,
 } from "./provider.js";
+
+export {
+  liveClientMessageSchema,
+  liveServerMessageSchema,
+  liveErrorCodes,
+  liveTopicSchema,
+  matchFrameSchema,
+  MAX_SUBSCRIPTIONS_PER_CONNECTION,
+  parseLiveClientMessage,
+  roomFrameSchema,
+  WS_PROTOCOL_VERSION,
+} from "./ws.js";
+
+export type {
+  LiveClientMessage,
+  LiveServerMessage,
+  LiveTopic,
+  MatchFrame,
+  RoomFrame,
+} from "./ws.js";

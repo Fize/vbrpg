@@ -212,6 +212,26 @@ vi.mock("vue-router", () => ({
   useRoute: () => ({ params: { instanceId } }),
 }));
 
+/** The live socket, faked: the test plays the server by calling `pushMatch`. */
+let pushMatch: ((detail: MatchDetail) => void) | null = null;
+let liveStatusListener: ((status: "connecting" | "open" | "closed") => void) | null = null;
+vi.mock("../services/live", () => ({
+  live: {
+    subscribeMatch: (_instanceId: string, listener: (detail: MatchDetail) => void) => {
+      pushMatch = listener;
+      return () => {
+        pushMatch = null;
+      };
+    },
+    subscribeRoom: () => () => undefined,
+    onStatus: (listener: (status: "connecting" | "open" | "closed") => void) => {
+      liveStatusListener = listener;
+      listener("open");
+      return () => undefined;
+    },
+  },
+}));
+
 const readMatch = vi.fn(async (_instanceId: string) => current);
 const decideTakeover = vi.fn(async () => ({ outcome: "accepted" as const }));
 vi.mock("../services/api", () => ({
@@ -320,41 +340,28 @@ describe("match room", () => {
     );
   });
 
-  it("keeps the page current without anyone clicking refresh", async () => {
-    vi.useFakeTimers();
-    try {
-      const wrapper = mount(MatchView, { global: { plugins: [ElementPlus] } });
-      await flushPromises();
-      expect(readMatch).toHaveBeenCalledTimes(1);
+  it("keeps the page current from the live socket, without anyone clicking refresh", async () => {
+    const wrapper = await render();
+    // One read paints the page; everything after it comes down the socket.
+    expect(readMatch).toHaveBeenCalledTimes(1);
 
-      current = { ...voting, summary: { ...voting.summary, sequence: 9 } };
-      await vi.advanceTimersByTimeAsync(3_000);
-      await flushPromises();
+    pushMatch?.({ ...voting, summary: { ...voting.summary, sequence: 9 } });
+    await flushPromises();
 
-      expect(readMatch).toHaveBeenCalledTimes(2);
-      expect(wrapper.find(".seq").text()).toContain("9");
-      wrapper.unmount();
-    } finally {
-      vi.useRealTimers();
-    }
+    expect(readMatch).toHaveBeenCalledTimes(1);
+    expect(wrapper.find(".seq").text()).toContain("9");
+    wrapper.unmount();
   });
 
-  it("stops reading once the match is over", async () => {
-    vi.useFakeTimers();
-    try {
-      current = { ...detail, summary: { ...detail.summary, status: "completed" } };
-      mount(MatchView, { global: { plugins: [ElementPlus] } });
-      await flushPromises();
-      expect(readMatch).toHaveBeenCalledTimes(1);
+  it("says so when the live connection is down", async () => {
+    const wrapper = await render();
+    expect(wrapper.text()).not.toContain("实时连接断开");
 
-      await vi.advanceTimersByTimeAsync(9_000);
-      await flushPromises();
+    // The fake reports "open" on subscribe; this is the degraded case the page must show.
+    liveStatusListener?.("connecting");
+    await flushPromises();
 
-      // A finished match does not change; asking again would be noise.
-      expect(readMatch).toHaveBeenCalledTimes(1);
-    } finally {
-      vi.useRealTimers();
-    }
+    expect(wrapper.text()).toContain("实时连接断开");
   });
 
   it("promotes nothing when a seat holds more than one secret", async () => {

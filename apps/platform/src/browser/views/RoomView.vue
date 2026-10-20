@@ -11,6 +11,7 @@ import {
   type RoomSeat,
 } from "../services/api";
 import { copyText } from "../services/clipboard";
+import { live, type LiveStatus } from "../services/live";
 import { uiErrorMessage } from "../services/messages";
 import { formatTime, isOpen, statusLabel, statusTag } from "../services/match-labels";
 
@@ -88,30 +89,34 @@ onMounted(load);
 watch(roomId, load);
 
 /**
- * Other people take seats and get ready, so the room reads again on a timer. Only the parts others
- * move: the owner's unsaved seat plan stays exactly as they left it.
+ * Other people take seats and get ready while this page is open, so the room comes down the live
+ * socket. Only what others move is replaced: the owner's unsaved seat plan stays as they left it.
  */
-const POLL_MS = 3_000;
-let poll: ReturnType<typeof setInterval> | null = null;
+const liveStatus = ref<LiveStatus>("closed");
+let unsubscribe: (() => void) | null = null;
 
-async function refreshQuietly(): Promise<void> {
-  const detail = room.value;
-  if (detail === null || detail.status !== "open") return;
-  if (loading.value || busy.value || planDirty.value) return;
-  try {
-    room.value = await api.readRoom(roomId.value);
-    matches.value = await api.listRoomMatches(roomId.value);
-  } catch {
-    // A dropped poll is not something the reader has to see; the next tick asks again.
-  }
+function follow(next: RoomDetail): void {
+  room.value = next;
+  if (planDirty.value) return;
+  // The seat plan is owner-editable state; a frame must not overwrite a half-finished edit.
+  draftPlan.value = next.seatPlan.map((seat) => ({ key: seat.key, control: seat.control }));
+  void api
+    .listRoomMatches(roomId.value)
+    .then((rows) => {
+      matches.value = rows;
+    })
+    .catch(() => undefined);
 }
 
 onMounted(() => {
-  poll = setInterval(refreshQuietly, POLL_MS);
+  unsubscribe = live.subscribeRoom(roomId.value, follow);
+  live.onStatus((status) => {
+    liveStatus.value = status;
+  });
 });
 onUnmounted(() => {
-  if (poll !== null) clearInterval(poll);
-  poll = null;
+  unsubscribe?.();
+  unsubscribe = null;
 });
 
 async function run(action: () => Promise<unknown>): Promise<void> {
@@ -199,9 +204,17 @@ function seatLabel(seat: RoomSeat): string {
         <el-tag v-if="room?.playing" type="warning" effect="plain" size="small"
           >同一时间只有一局</el-tag
         >
-        <el-button class="spacer" text :icon="Refresh" :loading="loading" @click="load"
-          >刷新</el-button
+        <el-tag
+          v-if="liveStatus !== 'open'"
+          class="spacer"
+          type="warning"
+          effect="plain"
+          size="small"
         >
+          实时连接断开，正在重连
+        </el-tag>
+        <span v-else class="spacer" />
+        <el-button text :icon="Refresh" :loading="loading" @click="load">刷新</el-button>
       </div>
       <p class="page-sub">
         <span class="room-code mono">{{ room?.code ?? "······" }}</span>

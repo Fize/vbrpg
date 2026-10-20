@@ -4,6 +4,7 @@ import { useRoute } from "vue-router";
 import { ArrowLeft, Refresh } from "@element-plus/icons-vue";
 import { api, apiRequestId, type MatchSeat } from "../services/api";
 import { uiErrorMessage } from "../services/messages";
+import { live, type LiveStatus } from "../services/live";
 import {
   carriesContent,
   describePayload,
@@ -166,30 +167,33 @@ async function load(): Promise<void> {
 }
 
 onMounted(load);
-watch(instanceId, load);
 
 /**
- * Other seats move on their own — an AI seat answers in seconds — so the page reads again on a
- * timer. A failed poll stays silent and the next one retries: a background read is not news.
+ * Other seats move on their own — an AI answers in seconds, a person in another tab — so the match
+ * arrives on the live socket: a snapshot when the page subscribes, then only the rows that are new.
+ * The initial HTTP read stays, so the page paints before the socket is even open.
  */
-const POLL_MS = 3_000;
-let poll: ReturnType<typeof setInterval> | null = null;
-
-async function refreshQuietly(): Promise<void> {
-  if (loading.value || actingOn.value !== null || !open.value) return;
-  try {
-    detail.value = await api.readMatch(instanceId.value);
-  } catch {
-    // The reader keeps the last good page; the next tick asks again.
-  }
-}
+const liveStatus = ref<LiveStatus>("closed");
+const liveListener = (next: Detail): void => {
+  detail.value = next;
+};
+let unsubscribe: (() => void) | null = null;
 
 onMounted(() => {
-  poll = setInterval(refreshQuietly, POLL_MS);
+  unsubscribe = live.subscribeMatch(instanceId.value, liveListener);
+  live.onStatus((status) => {
+    liveStatus.value = status;
+  });
 });
 onUnmounted(() => {
-  if (poll !== null) clearInterval(poll);
-  poll = null;
+  unsubscribe?.();
+  unsubscribe = null;
+});
+watch(instanceId, (id) => {
+  unsubscribe?.();
+  detail.value = null;
+  void load();
+  unsubscribe = live.subscribeMatch(id, liveListener);
 });
 
 /** The countdown is local: the server owns the deadline, the page only says how long is left. */
@@ -244,9 +248,17 @@ async function submit(payload: {
         我的席位 {{ mySeat.key }}
       </el-tag>
       <el-tag v-else-if="detail" type="info" effect="plain" size="small">观战中</el-tag>
-      <el-button class="spacer" text :icon="Refresh" :loading="loading" @click="load"
-        >刷新</el-button
+      <el-tag
+        v-if="liveStatus !== 'open'"
+        class="spacer"
+        type="warning"
+        effect="plain"
+        size="small"
       >
+        实时连接断开，正在重连
+      </el-tag>
+      <span v-else class="spacer" />
+      <el-button text :icon="Refresh" :loading="loading" @click="load">刷新</el-button>
     </header>
 
     <el-alert

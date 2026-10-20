@@ -13,6 +13,8 @@ export default defineConfig({
       "/v1": {
         target: process.env.API_PROXY_TARGET ?? "http://localhost:3000",
         changeOrigin: false,
+        // The console keeps one live socket open; the dev server has to forward the upgrade too.
+        ws: true,
       },
     },
   },

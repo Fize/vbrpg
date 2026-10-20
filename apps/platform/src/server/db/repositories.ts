@@ -190,11 +190,14 @@ export async function findEventByIdempotencyKey(
 export async function listGameEvents(
   db: DbExecutor,
   instanceId: string,
+  /** Only rows after this sequence: a reader that already has the transcript asks for the rest. */
+  afterSequence = 0,
 ): Promise<Array<Selectable<GameEventsTable>>> {
   return db
     .selectFrom("game_events")
     .selectAll()
     .where("instance_id", "=", instanceId)
+    .where("sequence", ">", afterSequence)
     .orderBy("sequence", "asc")
     .execute();
 }
