@@ -46,8 +46,10 @@
 
 ## Tasks
 
-- [ ] `game/module.ts` + `projector.ts`：`waiting` 纳入可见性规则，新增按读者投影等待点的函数。
-- [ ] `match/service.ts`：`read` 用投影后的等待点；征询的 `audience` 按范围落库，`canDecide` 按范围算。
+- [x] `game/projector.ts`：`projectWaiting(visibility, state, viewer)`——`waiting` 进可见性规则，
+  缺省公开；看不见的读者只拿到 `{kind, stepId}`，`participantIds` 与 `actions` 为空。
+- [x] `match/service.ts`：`read` 用投影后的等待点；`canDecide` 与 `decideTakeover` 都按「这个回合
+  对谁可见」判定（公开回合仍是全场真人席位，隐藏回合只有被问到的席位）。
 - [ ] `ws/hub.ts`：帧里的 `waiting` 走同一投影（不另写一份）。
 - [ ] `match/service.ts`：并行等待点按席位计时（`sweepTurns` 逐个席位判定）。
 - [ ] 迁移 `0009_waiting_visibility`：只改 `seat_takeover_requests.audience` 的取值域与索引，不动历史行。
@@ -58,7 +60,7 @@
       集成（秘密回合的征询只有范围内的人能表态）、浏览器（一局狼人杀跑完）。
 - [ ] 文档：本文档记结果、路线图加 M10、`ws-protocol.md` 补一句等待点按可见性投影。
 
-## 素材：复用旧版
+## 素材：复用旧版（已完成拷贝与压缩）
 
 旧版（只作参考的 `frontend/`）里有整套狼人杀美术，直接复用，不重画。逐文件清单：
 
@@ -81,8 +83,9 @@
   这样同一角色在桌上看起来也不是同一个人。
 - 图片只是「这个席位拿的是什么角色」的另一种画法，可见性和角色完全一致：只发给持有该角色的席位，
   观众和别的席位看不到。
-- 两张 1.6 MB 的背景图占了整包八成体积。先原样用；如果首屏体积成为问题，再把它们重编码到
-  200 KB 量级（质量 80 / 长边 1600），这是纯优化，不影响任何规则。
+- 已按这个方案落地：`apps/platform/src/browser/assets/werewolf/`，`sips` 重编码为
+  背景 252 KB × 2 + 228 KB（长边 1600、质量 80），角色像 44–68 KB（长边 512、质量 82），
+  从 4.1 MB 降到 1.2 MB；`index.ts` 给出角色 → 图片的映射与 `portraitFor(roleId, seat)`。
 
 ## 明确不做
 
