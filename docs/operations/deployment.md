@@ -105,8 +105,9 @@ DATABASE_URL=… pnpm migrate:down -- --steps=1
   不记请求体、密钥或 cookie。删账号时 `actor_user_id` 置空，审计行保留。
 - **对局记录**：`game_events` 是每局的完整历史，含模型调用的思考、工具调用与 token 用量，
   控制台房间页的「详细」档可以看到。
-- **指标**：`GET /v1/admin/metrics`（管理员只读）给动作延迟分位、错误率、卡住的对局、
-  AI 成功率与 token 用量；口径见 `docs/m5-02-metrics-plan.md`。计数是**每进程**的。
+- **没有指标端点**：进程内计数与 `/v1/admin/metrics` 都拆了（个人产品，理由见路线图 M5）。
+  出问题按这三处查：日志里的 `reqId`、`audit_logs` 的运维动作、`game_events` 的对局历史
+  （模型调用与 token 用量也在那里）。5xx 与未捕获异常只落在日志里，没有单独的错误表。
 - **健康检查**：`GET /health` 是唯一的探针接口。
 
 ## 7.1 容量
@@ -122,7 +123,7 @@ DATABASE_URL=… pnpm migrate:down -- --steps=1
    池 10 时 p99 差三倍。
 3. **数据库与 API 同宿主或同网络**：跨层的每跳延迟会直接乘在每个请求上；读路径每次 5 条 SQL。
 
-再往上加人只需要加 `--role=api` 副本（进程无状态；`/v1/admin/metrics` 与限流是每副本的，
+再往上加人只需要加 `--role=api` 副本（进程无状态；登录与开局限流是每副本的，
 要么前面挡一层，要么按副本数折算）。改完用同一脚本复验：
 
 ```bash

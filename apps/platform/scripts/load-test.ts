@@ -114,12 +114,6 @@ interface MatchRead {
   view?: { publicState?: { alive?: string[]; discussed?: string[]; spoken?: string[] } };
 }
 
-interface MetricsRead {
-  http?: { responses?: number; serverErrors?: number; errorRate?: number };
-  actions?: { latencyMs?: unknown };
-  matches?: { stuck?: number } | null;
-}
-
 interface CallInit {
   method: string;
   headers: Record<string, string>;
@@ -210,13 +204,9 @@ async function submit(account: Account, instanceId: string, idempotencyKey: stri
   });
 }
 
-async function provision(
-  db: ReturnType<typeof createDb>,
-  username: string,
-  role: "user" | "admin",
-): Promise<Account> {
+async function provision(db: ReturnType<typeof createDb>, username: string): Promise<Account> {
   const userId = randomUUID();
-  await createPlatformUser(db, { id: userId, username, passwordHash: "load-test", role });
+  await createPlatformUser(db, { id: userId, username, passwordHash: "load-test", role: "user" });
   const token = randomBytes(32).toString("base64url");
   const csrf = randomBytes(32).toString("base64url");
   const now = Date.now();
@@ -235,7 +225,7 @@ async function provisionAll(db: ReturnType<typeof createDb>, names: string[]): P
   const accounts: Account[] = [];
   for (let index = 0; index < names.length; index += 50) {
     const batch = names.slice(index, index + 50);
-    accounts.push(...(await Promise.all(batch.map((name) => provision(db, name, "user")))));
+    accounts.push(...(await Promise.all(batch.map((name) => provision(db, name)))));
   }
   return accounts;
 }
@@ -259,8 +249,7 @@ try {
     db,
     Array.from({ length: VIEWERS }, (_, index) => `lt-${run}-view-${index}`),
   );
-  const admin = await provision(db, `lt-${run}-admin`, "admin");
-  console.log(`provisioned ${seatAccounts.length + viewers.length + 1} accounts`);
+  console.log(`provisioned ${seatAccounts.length + viewers.length} accounts`);
 
   const instances: Array<{ instanceId: string; seats: Account[] }> = [];
   const tables = Array.from({ length: MATCHES }, (_, index) =>
@@ -296,11 +285,6 @@ try {
     );
   }
   console.log(`created ${instances.length} matches in ${Math.round(performance.now() - startedAt)}ms`);
-
-  const before = (await call(setup, `${BASE}/v1/admin/metrics`, {
-    method: "GET",
-    headers: headersFor(admin, false),
-  })).body as MetricsRead | null;
 
   /** A fixed-interval token: the run offers exactly the target rate and never bursts. */
   const parked: Array<() => void> = [];
@@ -400,10 +384,6 @@ try {
   for (let release = parked.shift(); release !== undefined; release = parked.shift()) release();
   await Promise.allSettled([...drivers, ...viewerLoops]);
 
-  const after = (await call(setup, `${BASE}/v1/admin/metrics`, {
-    method: "GET",
-    headers: headersFor(admin, false),
-  })).body as MetricsRead | null;
   generatorLag.disable();
   const elapsedSeconds = (performance.now() - startedAt) / 1_000;
   // The rate is judged over the window the load was offered, not over account provisioning.
@@ -411,7 +391,13 @@ try {
   const actionSummary = summarize(actions);
   const viewerSummary = summarize(viewerReads);
   const perSecond = Math.round((actions.count / loadSeconds) * 10) / 10;
-  const serverError = Number(after?.http?.serverErrors ?? 0) - Number(before?.http?.serverErrors ?? 0);
+  const countFrom = (statuses: Record<string, number>, from: number): number =>
+    Object.entries(statuses).reduce(
+      (sum, [status, count]) => (Number(status) >= from ? sum + count : sum),
+      0,
+    );
+  const serverErrors =
+    countFrom(actionSummary.statuses, 500) + countFrom(viewerSummary.statuses, 500);
   const connectionErrors =
     [...actions.failures.values()].reduce((sum, value) => sum + value, 0) +
     [...viewerReads.failures.values()].reduce((sum, value) => sum + value, 0);
@@ -419,7 +405,7 @@ try {
   // to the database baseline instead of being a pass/fail line: see docs/m5-01-capacity-plan.md.
   const latencyWithinThreshold =
     actionSummary.p99 <= ACTION_P99_MS && viewerSummary.p99 <= READ_P99_MS;
-  const met = perSecond >= ACTION_RATE * 0.95 && serverError === 0 && connectionErrors === 0;
+  const met = perSecond >= ACTION_RATE * 0.95 && serverErrors === 0 && connectionErrors === 0;
 
   console.log(
     JSON.stringify(
@@ -438,13 +424,8 @@ try {
         viewerReads: viewerSummary,
         driverReads: summarize(driverReads),
         setup: summarize(setup),
-        server: {
-          responses: Number(after?.http?.responses ?? 0) - Number(before?.http?.responses ?? 0),
-          serverErrors: serverError,
-          errorRate: after?.http?.errorRate ?? null,
-          actionLatency: after?.actions?.latencyMs ?? null,
-          stuckMatches: after?.matches?.stuck ?? null,
-        },
+        serverErrors,
+        connectionErrors,
         generator: {
           loopDelayMs: {
             p50: Math.round(generatorLag.percentile(50) / 1e5) / 10,
