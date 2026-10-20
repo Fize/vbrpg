@@ -75,8 +75,8 @@ apps/platform/
 
 仓库根的 `backend/`、`frontend/` 是旧系统，不在交付门槛内。
 
-三种角色、同一个镜像：`--role=api`（HTTP + 静态资源）、`--role=worker`（推进对局）、`--role=both`（本地开发）。
-浏览器产物由 api 角色同源提供，因此不再需要 nginx、跨域配置或第二个服务。
+一个进程、一个镜像（2026-10-20 撤掉了 `--role` 拆分）：HTTP、浏览器产物、对局推进都在同一个进程里，
+因此不需要 nginx、跨域配置或第二个服务，推进与它的订阅者之间也不需要跨进程通知。
 
 推荐技术组合：
 
@@ -559,6 +559,9 @@ Greenfield：**不迁移旧数据、不做双轨切流、不引入兼容层**（
 - **第三轮（2026-10-15，已随第六轮撤除）**：显式循环节点（`loop`）与发布期环规则；狼人杀包升级为多回合；修复 worker 领取查询的时钟来源缺陷（`pending_commands.available_at` 改为与数据库时钟比较，该修复保留）。
 - **第四轮（2026-10-15，已随第六轮撤除）**：AI prompt 改为按席位投影（不再序列化权威状态与事件 payload）。其中"prompt 不得泄漏"这条原则仍然成立，代码化游戏沿用同一套投影。
 - **第五轮（2026-10-15，已随第六轮撤除）**：agent 定义随版本保存（`agents[]`）、每席位一个 agent 的会话模型。
+- **第七轮（2026-10-20）**：撤掉 `--role=api|worker` 拆分，一个进程同时做 HTTP、控制台与对局推进。
+  理由：跨进程的推进无法送到浏览器的订阅者，而拆分的收益（后台循环独立、可单独扩容）对这个产品不成立；
+  代价是把一份部署面翻成两份。将来真要独立扩 AI 吞吐时再拆，届时补 `LISTEN/NOTIFY` 广播。
 
 ### 第六轮（2026-10-15）：撤除 DSL，改为代码化游戏封装
 
@@ -583,7 +586,7 @@ Greenfield：**不迁移旧数据、不做双轨切流、不引入兼容层**（
 **决策**：`packages/{contracts,db,runtime,workflow-engine}` + `apps/{api,worker,web}` 合并为一个 `apps/platform`：
 
 - `src/shared`（契约）、`src/server`（进程侧 + 游戏内核）、`src/browser`（控制台）三个 tsconfig project；
-- 一个镜像两种角色：`--role=api|worker|both`，api 角色同源提供浏览器产物（不再需要 nginx、第二个镜像与跨域配置）；
+- 一个镜像一个进程：同源提供浏览器产物并自己推进对局（不再需要 nginx、第二个镜像、跨域配置，也没有跨进程广播）；
 - 内核从包变成 `src/server/game/`，`workflow-engine` 这个名字与它的 DSL 词汇一起消失（`currentNodeId`/`waiting.nodeId` 改为 `stepId`）；
 - 契约的 `aiGenerate` 外部命令一并删除（平台当下只能执行 `schedule` 与 `emit`，AI 命令随 AI 工作回归）。
 

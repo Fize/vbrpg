@@ -6,18 +6,20 @@
 
 ## 1. 形态
 
-**一个包，一个镜像，两种角色**（ADR-007）：
+**一个包，一个镜像，一个进程**（ADR-007）：
 
 ```bash
-node apps/platform/dist/server/main.js --role=api      # HTTP + 静态控制台 + worker
-node apps/platform/dist/server/main.js --role=worker   # 只跑 AI 席位扫描
-node apps/platform/dist/server/main.js --role=both     # 单进程（本地演示）
+node apps/platform/dist/server/main.js     # HTTP + 控制台 + 对局推进，全在一起
 ```
 
-- `api` 同时托管编译好的控制台（`dist/browser`），同源，因此 cookie 与 CSRF 都不跨站；
+- 控制台编译进同一镜像（`dist/browser`），由这个进程同源托管，因此 cookie 与 CSRF 都不跨站；
   `/v1/*` 之外未命中的路径回退到 `index.html`，`/v1/*` 未命中的路径返回平台错误体（探针别指向随机路径）。
-- `worker` 不监听端口，只扫 `status in ('running','waiting')` 且 `waiting.participantIds` 包含某 AI 席位的对局，
-  按实例行锁逐个推进。多副本安全：抢到行锁的那个才会写。
+- 对局推进是同一个进程里的一个循环：扫 `status in ('running','waiting')` 且
+  `waiting.participantIds` 包含某 AI 席位的对局，按实例行锁逐个推进；顺带跑回合时钟。
+  它和 HTTP 同进程是刻意的——哪一局推进了，这一局的订阅者就在手边，不需要跨进程广播。
+- 曾经有过 `--role=api|worker` 的拆法（后台循环独立于请求量、可单独重启与扩容）。代价是每次推进都要
+  跨进程通知，而收益对一个个人产品不成立，所以撤掉了：现在跑一个进程就够。真需要把 AI 吞吐独立扩时
+  再拆，届时补一条 `LISTEN/NOTIFY` 做广播。
 - 单包的理由与边界见 ADR-007；拆包门槛是「≥2 个消费者或需要纯度做隔离测试」。
 
 ## 2. 配置
@@ -44,12 +46,11 @@ node apps/platform/dist/server/main.js --role=both     # 单进程（本地演�
 pnpm install --frozen-lockfile
 pnpm build              # 服务端 tsc + 控制台 vite
 pnpm migrate            # 需要 DATABASE_URL
-pnpm dev                # api 角色
-pnpm dev:worker         # worker 角色
-pnpm dev:web            # 控制台的 vite 开发服务器（把 /v1 反代到 api，见 vite.config.ts 的 API_PROXY_TARGET）
+pnpm dev                # 服务端（HTTP + 对局推进），需要先 pnpm build:web 才有控制台
+pnpm dev:web            # 只想改界面时用：vite 开发服务器，把 /v1 反代到上面那个进程
 ```
 
-整栈（PostgreSQL + 迁移 + api + worker）：
+整栈（PostgreSQL + 迁移 + 平台进程）：
 
 ```bash
 export PLATFORM_CREDENTIAL_KEY=$(node -e "console.log(require('node:crypto').randomBytes(32).toString('base64'))")
@@ -125,8 +126,9 @@ DATABASE_URL=… pnpm migrate:down -- --steps=1
    池 10 时 p99 差三倍。
 3. **数据库与 API 同宿主或同网络**：跨层的每跳延迟会直接乘在每个请求上；读路径每次 5 条 SQL。
 
-再往上加人只需要加 `--role=api` 副本（进程无状态；登录与开局限流是每副本的，
-要么前面挡一层，要么按副本数折算）。改完用同一脚本复验：
+再往上加人就是加副本（进程无状态；登录与开局限流是每副本的，要么前面挡一层，要么按副本数折算）。
+注意加副本之前要先解决「推进发生在 A 副本、订阅者在 B 副本」这件事：现在只有一个进程，所以不存在；
+真加副本时用 `LISTEN/NOTIFY` 广播推进。改完用同一脚本复验：
 
 ```bash
 ulimit -n 16384

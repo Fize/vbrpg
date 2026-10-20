@@ -12,9 +12,6 @@ import { createMatchService } from "./match/service.js";
 import { createRoomService } from "./room/service.js";
 import { createWordPairGenerator } from "./llm/word-pair.js";
 import { createAiSeatRunner } from "./match/ai-seat.js";
-import { createWorker } from "./worker.js";
-
-type Role = "api" | "worker" | "both";
 
 /** How long a human seat may sit on its turn, how long the table has to answer, and what counts as
  * somebody watching. All three are the same clock read from different ends. */
@@ -24,16 +21,6 @@ function turnClock() {
     responseMs: Number(process.env.MATCH_TAKEOVER_RESPONSE_MS ?? 30_000),
     viewerFreshnessMs: Number(process.env.MATCH_VIEWER_FRESHNESS_MS ?? 600_000),
   };
-}
-
-/** One package, one image, two roles: `--role=api|worker|both`, default api. */
-function parseRole(argv: readonly string[]): Role {
-  const flag = argv.find((argument) => argument.startsWith("--role="));
-  const value = flag?.slice("--role=".length) ?? "api";
-  if (value !== "api" && value !== "worker" && value !== "both") {
-    throw new Error(`Unknown role: ${value}`);
-  }
-  return value;
 }
 
 const CONTENT_TYPES: Record<string, string> = {
@@ -81,42 +68,88 @@ function registerStaticFiles(app: FastifyInstance, webRoot: string): void {
   });
 }
 
-async function startHttp(databaseUrl: string | undefined): Promise<void> {
-  const config = loadConfig();
-  const db =
-    databaseUrl === undefined
-      ? undefined
-      : createDb({ databaseUrl, maxConnections: config.databasePoolMax });
-  const app = buildApp({
-    config,
-    ...(db
-      ? {
-          platformStore: createPlatformStore(db),
-          ...mountedServices(db, config),
+/**
+ * The background loop: AI seats, the turn clock, and idle matches. It runs in the same process as
+ * HTTP on purpose — whatever advances a match, the subscribers to that match are in reach.
+ */
+function startBackgroundLoop(input: {
+  db: ReturnType<typeof createDb>;
+  registry: ReturnType<typeof createBuiltInRegistry>;
+  matchService: ReturnType<typeof createMatchService>;
+  credentialKey: ReturnType<typeof loadConfig>["credentialKey"];
+}): { stop(): void } {
+  const clock = turnClock();
+  const pollIntervalMs = Number(process.env.WORKER_POLL_INTERVAL_MS ?? 1_000);
+  let stopped = false;
+  let wake: (() => void) | null = null;
+
+  const runner =
+    input.credentialKey === undefined
+      ? null
+      : createAiSeatRunner({
+          db: input.db,
+          registry: input.registry,
+          service: input.matchService,
+          credentialKey: input.credentialKey,
+          workerId: process.env.WORKER_ID ?? `worker-${process.pid}`,
+        });
+  if (runner === null) {
+    console.warn("PLATFORM_CREDENTIAL_KEY is not set: AI seats will not move");
+  }
+
+  void (async () => {
+    while (!stopped) {
+      if (runner !== null) {
+        try {
+          await runner.runOnce();
+        } catch (error) {
+          console.error({ err: error }, "worker poll failed");
         }
-      : {}),
-  });
+      }
+      try {
+        // The rules never see a clock: the platform asks about late seats, and closes what nobody wants.
+        const sweep = await input.matchService.sweepTurns(clock);
+        if (sweep.asked.length > 0)
+          console.warn({ asked: sweep.asked }, "takeover questions opened");
+        if (sweep.takenOver.length > 0)
+          console.warn({ takenOver: sweep.takenOver }, "seat handed to an ai");
+        if (sweep.ended.length > 0)
+          console.warn({ ended: sweep.ended }, "matches closed by the turn clock");
+      } catch (error) {
+        console.error({ err: error }, "turn sweep failed");
+      }
+      await pause(pollIntervalMs);
+    }
+  })();
 
-  const webRoot = fileURLToPath(new URL("../browser", import.meta.url));
-  if (existsSync(webRoot)) {
-    registerStaticFiles(app, webRoot);
+  function pause(ms: number): Promise<void> {
+    return new Promise((done) => {
+      const timer = setTimeout(() => {
+        wake = null;
+        done();
+      }, ms);
+      // A shutdown must not wait out the poll interval.
+      wake = () => {
+        clearTimeout(timer);
+        done();
+      };
+    });
   }
 
-  if (db) {
-    app.addHook("onClose", async () => closeDb(db));
-  }
-
-  await app.listen({ host: "0.0.0.0", port: config.port });
+  return {
+    stop() {
+      stopped = true;
+      wake?.();
+    },
+  };
 }
 
-/**
- * The game registry and the services built on it. The API needs the room service, the worker only
- * the seat runner, so both paths mount the same pieces and pick what they use.
- */
+/** The game registry and the services built on it, shared by the routes and the background loop. */
 function mountedServices(
   db: ReturnType<typeof createDb>,
   config: ReturnType<typeof loadConfig>,
 ): {
+  registry: ReturnType<typeof createBuiltInRegistry>;
   matchService: ReturnType<typeof createMatchService>;
   roomService: ReturnType<typeof createRoomService>;
 } {
@@ -127,79 +160,65 @@ function mountedServices(
     // The platform's own model, used when a game asks for a category instead of words.
     wordPairs: createWordPairGenerator({ db, credentialKey: config.credentialKey }),
   });
-  return { matchService, roomService: createRoomService({ db, registry, matchService }) };
+  return { registry, matchService, roomService: createRoomService({ db, registry, matchService }) };
 }
 
-async function startWorker(databaseUrl: string | undefined): Promise<void> {
-  if (databaseUrl === undefined) {
-    throw new Error("DATABASE_URL is required for the worker role");
+async function main(): Promise<void> {
+  // The role split is gone; a deploy script still passing it must fail loudly, not silently run more.
+  const stale = process.argv.find((argument) => argument.startsWith("--role"));
+  if (stale !== undefined) {
+    throw new Error(
+      `${stale} is no longer supported: one process serves HTTP, the console and the match loop`,
+    );
   }
   const config = loadConfig();
-  const db = createDb({ databaseUrl, maxConnections: config.databasePoolMax });
-  const registry = createBuiltInRegistry();
-  const credentialKey = config.credentialKey;
-  if (!credentialKey) {
-    throw new Error("PLATFORM_CREDENTIAL_KEY is required to run AI seats");
+  const databaseUrl = process.env.DATABASE_URL;
+  if (databaseUrl === undefined) {
+    throw new Error("DATABASE_URL is required");
   }
-  const matchService = createMatchService({ db, registry });
-  const workerId = process.env.WORKER_ID ?? `worker-${process.pid}`;
-  const clock = turnClock();
-  const runner = createAiSeatRunner({
+  const db = createDb({ databaseUrl, maxConnections: config.databasePoolMax });
+  const { registry, matchService, roomService } = mountedServices(db, config);
+
+  const app = buildApp({
+    config,
+    platformStore: createPlatformStore(db),
+    matchService,
+    roomService,
+  });
+
+  // The console is built next to the server code and served by this process: one origin, no proxy,
+  // no second deployable. `pnpm build:web` puts it in `dist/browser` whether the server runs from
+  // source or from `dist`.
+  const webRoot = fileURLToPath(new URL("../../dist/browser", import.meta.url));
+  if (existsSync(join(webRoot, "index.html"))) {
+    registerStaticFiles(app, webRoot);
+  } else {
+    console.warn({ webRoot }, "no built console found: run `pnpm build:web`");
+  }
+  app.addHook("onClose", async () => closeDb(db));
+
+  await app.listen({ host: "0.0.0.0", port: config.port });
+
+  const loop = startBackgroundLoop({
     db,
     registry,
-    service: matchService,
-    credentialKey,
-    workerId,
+    matchService,
+    credentialKey: config.credentialKey,
   });
-  const worker = createWorker(
-    {
-      workerId,
-      pollIntervalMs: Number(process.env.WORKER_POLL_INTERVAL_MS ?? 1_000),
-    },
-    console,
-    () => runner.runOnce(),
-  );
 
-  let running = true;
-  const stop = (): void => {
-    running = false;
+  let closing = false;
+  const shutdown = (): void => {
+    if (closing) return;
+    closing = true;
+    loop.stop();
+    void app.close();
   };
-  process.on("SIGINT", stop);
-  process.on("SIGTERM", stop);
-
-  while (running) {
-    try {
-      await worker.runOnce();
-    } catch (error) {
-      console.error({ err: error }, "worker poll failed");
-    }
-    try {
-      // The rules never see a clock: the platform asks about late seats, and closes what nobody wants.
-      const sweep = await matchService.sweepTurns(clock);
-      if (sweep.asked.length > 0) console.warn({ asked: sweep.asked }, "takeover questions opened");
-      if (sweep.takenOver.length > 0)
-        console.warn({ takenOver: sweep.takenOver }, "seat handed to an ai");
-      if (sweep.ended.length > 0)
-        console.warn({ ended: sweep.ended }, "matches closed by the turn clock");
-    } catch (error) {
-      console.error({ err: error }, "turn sweep failed");
-    }
-    if (!running) break;
-    await new Promise((done) => setTimeout(done, worker.config.pollIntervalMs));
-  }
-  await closeDb(db);
+  process.on("SIGINT", shutdown);
+  process.on("SIGTERM", shutdown);
 }
 
-const role = parseRole(process.argv.slice(2));
-const databaseUrl = process.env.DATABASE_URL;
-
 try {
-  if (role === "api" || role === "both") {
-    await startHttp(databaseUrl);
-  }
-  if (role === "worker" || role === "both") {
-    await startWorker(databaseUrl);
-  }
+  await main();
 } catch (error) {
   console.error({ err: error }, "platform failed to start");
   process.exitCode = 1;

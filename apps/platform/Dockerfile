@@ -13,4 +13,4 @@ WORKDIR /app
 COPY --from=build /app /app
 ENV NODE_ENV=production
 EXPOSE 3000
-CMD ["node", "apps/platform/dist/server/main.js", "--role=api"]
+CMD ["node", "apps/platform/dist/server/main.js"]

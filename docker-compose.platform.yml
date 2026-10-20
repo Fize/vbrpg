@@ -1,4 +1,5 @@
-# One image, two roles: the api role also serves the browser bundle, so everything is same-origin.
+# One image, one process: HTTP, the console and the match loop live together, so everything is
+# same-origin and a match advance is a function call away from its subscribers.
 services:
   platform-postgres:
     image: postgres:16-alpine
@@ -56,15 +57,6 @@ services:
       interval: 5s
       timeout: 5s
       retries: 12
-
-  platform-worker:
-    image: vbrpg-platform:local
-    command: ["node", "apps/platform/dist/server/main.js", "--role=worker"]
-    environment:
-      DATABASE_URL: postgres://vbrpg:${PLATFORM_POSTGRES_PASSWORD:-vbrpgpassword}@platform-postgres:5432/vbrpg_platform
-    depends_on:
-      platform-migrate:
-        condition: service_completed_successfully
 
 volumes:
   platform_postgres_data:

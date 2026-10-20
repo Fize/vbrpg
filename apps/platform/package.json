@@ -4,14 +4,11 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "tsx watch src/server/main.ts --role=api",
-    "dev:worker": "tsx watch src/server/main.ts --role=worker",
+    "dev": "tsx watch src/server/main.ts",
     "dev:web": "vite",
     "build": "rm -rf dist && tsc -p tsconfig.server.json && vite build",
     "build:server": "rm -rf dist/server dist/shared && tsc -p tsconfig.server.json",
     "build:web": "vite build",
-    "start:api": "node dist/server/main.js --role=api",
-    "start:worker": "node dist/server/main.js --role=worker",
     "typecheck": "tsc -p tsconfig.shared.json --noEmit && tsc -p tsconfig.server.json --noEmit && vue-tsc -p tsconfig.browser.json --noEmit",
     "lint": "eslint .",
     "lint:fix": "eslint . --fix",
@@ -27,7 +24,8 @@
     "check:model-call": "tsx scripts/model-call-check.ts",
     "rotate-credential-key": "tsx scripts/rotate-credential-key.ts",
     "backup-restore-drill": "tsx scripts/backup-restore-drill.ts",
-    "load:test": "tsx scripts/load-test.ts"
+    "load:test": "tsx scripts/load-test.ts",
+    "start": "node dist/server/main.js"
   },
   "dependencies": {
     "@element-plus/icons-vue": "^2.3.2",

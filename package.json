@@ -14,13 +14,13 @@
     "test:e2e": "pnpm --filter @vbrpg/platform test:e2e",
     "dev": "pnpm --filter @vbrpg/platform dev",
     "dev:web": "pnpm --filter @vbrpg/platform dev:web",
-    "dev:worker": "pnpm --filter @vbrpg/platform dev:worker",
     "migrate": "pnpm --filter @vbrpg/platform migrate",
     "migrate:down": "pnpm --filter @vbrpg/platform migrate:down",
     "bootstrap-admin": "pnpm --filter @vbrpg/platform bootstrap-admin",
     "check:provider-endpoint": "pnpm --filter @vbrpg/platform check:provider-endpoint",
     "check:model-call": "pnpm --filter @vbrpg/platform check:model-call",
     "rotate-credential-key": "pnpm --filter @vbrpg/platform rotate-credential-key",
-    "backup-restore-drill": "pnpm --filter @vbrpg/platform backup-restore-drill"
+    "backup-restore-drill": "pnpm --filter @vbrpg/platform backup-restore-drill",
+    "start": "pnpm --filter @vbrpg/platform start"
   }
 }

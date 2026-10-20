@@ -57,7 +57,7 @@
 ## 实测
 
 环境：12 核 arm64 macOS，Node 26.5，PostgreSQL 跑在 Docker Desktop（`127.0.0.1:5546`，端口转发进 VM），
-压测机、API、数据库**同一台机器**；API 单进程（`--role=api`，无 worker），`DATABASE_POOL_MAX=40`。
+压测机、API、数据库**同一台机器**；API 单进程（当时用 `--role=api` 起，对局推进没参与压测），`DATABASE_POOL_MAX=40`。
 
 ### 目标负载（100 局 / 1000 观察者 / 20 次动作每秒，103 秒）
 

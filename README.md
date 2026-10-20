@@ -28,7 +28,7 @@ apps/platform/
   e2e/            # Playwright
 ```
 
-一个镜像两种角色：`node dist/server/main.js --role=api|worker|both`。
+一个镜像一个进程：`node dist/server/main.js` 同时提供 HTTP、控制台与对局推进。
 
 ## 快速开始
 
@@ -41,9 +41,8 @@ export PLATFORM_CREDENTIAL_KEY="$(openssl rand -base64 32)"   # 生产必填
 pnpm migrate
 pnpm bootstrap-admin -- --username admin --password 'ChangeMe-123456'
 
-pnpm dev          # api + 静态控制台（3000）
-pnpm dev:worker   # worker 角色
-pnpm dev:web      # 前端热更新（5173，代理 /v1 到 3000）
+pnpm dev          # 服务端 + 静态控制台，一个进程（3000）
+pnpm dev:web      # 只想改界面时：前端热更新（5173，代理 /v1 到 3000）
 ```
 
 ## 验证
