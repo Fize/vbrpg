@@ -10,6 +10,7 @@ import {
 } from "../llm/client.js";
 import { chooseModelBinding, type ModelBinding } from "../llm/binding.js";
 import { buildSeatPrompt, retryInstruction } from "../llm/prompt.js";
+import { projectRecord } from "./record-projection.js";
 import { AppError, type CredentialKey } from "../runtime/index.js";
 import {
   claimAiTurn,
@@ -136,12 +137,16 @@ export function createAiSeatRunner(deps: {
       participantId: seat.id,
       seatKeys,
       persona,
-      record: rows.map((row) => ({
-        sequence: row.sequence,
-        type: row.type,
-        participantId: row.participant_id,
-        payload: row.payload,
-      })),
+      record: projectRecord(
+        game,
+        rows.map((row) => ({
+          sequence: row.sequence,
+          type: row.type,
+          participantId: row.participant_id,
+          payload: row.payload,
+        })),
+        seat.id,
+      ),
       attempt: { index: 1, limit: maxCallsPerTurn },
     };
     const prompt = buildSeatPrompt(promptInput);

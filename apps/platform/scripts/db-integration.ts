@@ -637,16 +637,17 @@ try {
   assert.equal(refusing.calls.count, 2, "one refused call, then a good one");
 
   const aiRows = await matchService.read({ actor, instanceId: aiMatchId });
+  // A refused call is still recorded, but it asked for a secret ballot: the row belongs to the seat
+  // that made it, so the table's copy of the record has a hole where it used to be.
   assert.deepEqual(
     aiRows.record.map((row) => row.type),
-    ["instanceCreated", "aiCall", "aiCall", "seatMessage"],
+    ["instanceCreated", "aiCall", "seatMessage"],
   );
-  // The refused call stays in the record, with its usage and the action it asked for.
   assert.deepEqual(aiRows.record[1]?.payload["toolCalls"], [
-    { id: "c1", name: "vote", arguments: '{"target":"p2"}' },
+    { id: "c2", name: "seatMessage", arguments: '{"text":"我这东西冬天常见"}' },
   ]);
   assert.equal(aiRows.record[1]?.usage?.totalTokens, 620);
-  assert.equal(aiRows.record[1]?.participantId, aiRows.record[3]?.participantId);
+  assert.equal(aiRows.record[1]?.participantId, aiRows.record[2]?.participantId);
 
   // 2) A turn that never produces an action is a failure the game can see.
   const silent = scriptedClient([answer({ finishReason: "length" })]);

@@ -27,6 +27,7 @@ import {
 } from "../game/index.js";
 import { AppError } from "../runtime/index.js";
 import { dealPersonas, publicPersona, randomPersona, readPersona } from "./persona.js";
+import { projectRecord } from "./record-projection.js";
 import { resolveSeatReferences } from "./seat-reference.js";
 import { seededIndex } from "../game/seeded.js";
 import {
@@ -1312,7 +1313,7 @@ export function createMatchService(options: {
         waiting,
         // The same words an AI seat is given: a human seat deserves the rules it is playing by.
         briefing: mine ? (game.briefing?.(state, mine.id) ?? null) : null,
-        record: rows.map(toRecordRow),
+        record: projectRecord(game, rows.map(toRecordRow), mine?.id ?? null),
         actions: (game.actions ?? []).map((action) => ({
           name: action.name,
           label: action.label,
