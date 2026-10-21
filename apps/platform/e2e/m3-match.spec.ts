@@ -87,7 +87,7 @@ test.describe.serial("M7 房间与对局", () => {
     await page.goto("/lobby");
     await page.getByRole("button", { name: "创建房间" }).first().click();
     await expect(page.getByLabel("分类")).toBeVisible();
-    await expect(page.getByText("开局时才生成，现在是占位")).toBeVisible();
+    await expect(page.getByText("开局时才生成，现在是占位").first()).toBeVisible();
     await page.getByRole("button", { name: "取消" }).click();
 
     roomId = await createRoom(page, [
