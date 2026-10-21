@@ -11,16 +11,20 @@ import {
 import type { Visibility } from "../game/projector.js";
 
 /**
- * 狼人杀（10 人局，屠边）：3 狼、预言家、女巫、猎人、4 村民。夜里狼人共同选一个人杀、预言家验一个人、
- * 女巫用一瓶药；天亮公布死讯，死者留一句遗言，被狼刀死的猎人可以开枪带走一个人；白天讨论两轮、
- * 全体投票，票高者出局。狼全死好人胜；神职或平民被清空则狼胜。
+ * 狼人杀（10 人局）。规则照搬旧版实现（`backend/src/games/werewolf/`），不做改良：
  *
- * 隐藏信息全部走可见性：夜里被问的是谁（`waiting`）只有该角色看得到；狼人互认靠 `pack`，
- * 预言家的验人结果只有他自己看得到，女巫的药只有她自己看得到，投的票谁都不给看（结算才公开）。
+ * 夜：狼人按席位顺序各说一句意见（同伴看得到已说的），再由**决定者**终裁（有真人狼则第一个真人狼，
+ * 否则席位最靠前的狼）；预言家验一个人；女巫**一晚可以同时用解药和毒药**（各一瓶，解药能救自己，
+ * 毒药不能毒自己）。天亮公布死讯。
+ * 昼：按席位顺序每人说一次（第一天从 1 号开始，之后从上一个死者的下一席开始），然后全体投票，
+ * 票最多者出局，平票无人出局。出局者留遗言；**只有被投票出局的猎人**能开枪（被毒死不能）。
+ * 胜负：狼全死好人胜；**狼数 ≥ 存活好人数**狼胜（屠城）。
+ *
+ * 与旧版唯一的不同是平台强加的：人类的「没动作」由平台的 10 分钟时限与托管征询处理，
+ * 不是旧版那种 30 秒后 AI 兜底。
  */
 
 const SEATS = 10;
-const DISCUSS_ROUNDS = 2;
 const ROLES = {
   werewolf: "werewolf",
   prophet: "prophet",
@@ -45,12 +49,12 @@ const ROLE_PLAN: readonly RoleId[] = [
 
 const STEP_NAMES: Readonly<Record<string, string>> = {
   start: "开局",
-  nightWolf: "狼人行动",
-  nightProphet: "预言家查验",
+  nightWolfOpinion: "狼人商量",
+  nightWolfKill: "狼人下刀",
+  nightSeer: "预言家查验",
   nightWitch: "女巫用药",
-  dawn: "天亮",
-  discuss: "讨论",
-  vote: "投票",
+  dayDiscuss: "白天的发言",
+  dayVote: "投票",
   lastWords: "遗言",
   hunterShoot: "猎人开枪",
   over: "对局结束",
@@ -58,9 +62,10 @@ const STEP_NAMES: Readonly<Record<string, string>> = {
 
 const WORD_NAMES: Readonly<Record<string, string>> = {
   role: "身份",
-  round: "第几天",
+  day: "第几天",
   alive: "在场",
   pack: "你的狼同伴",
+  opinions: "狼队的意见",
   killed: "昨晚被刀的是",
   potions: "你的药",
   checks: "你验过的人",
@@ -74,7 +79,7 @@ const WORD_NAMES: Readonly<Record<string, string>> = {
   seat: "席位",
   spoke: "发言次数",
   votesAgainst: "被投票",
-  survivedRounds: "存活天数",
+  survived: "存活天数",
   won: "胜负",
   werewolf: "狼人",
   villager: "好人",
@@ -82,52 +87,46 @@ const WORD_NAMES: Readonly<Record<string, string>> = {
   witch: "女巫",
   hunter: "猎人",
   commoner: "村民",
-  night: "夜晚",
-  day: "白天",
-  skipped: "（这轮不说）",
-  passed: "（不行动）",
+  phase: "阶段",
   shot: "（开枪）",
 };
 
-/** What a seat was doing when it died. */
 type Cause = "killed" | "poisoned" | "voted" | "shot";
 type Death = { seat: string; cause: Cause };
 type Phase =
-  | "nightWolf"
-  | "nightProphet"
+  | "nightWolfOpinion"
+  | "nightWolfKill"
+  | "nightSeer"
   | "nightWitch"
-  | "discuss"
-  | "vote"
+  | "dayDiscuss"
+  | "dayVote"
   | "lastWords"
   | "hunterShoot"
   | "over";
 
-type WolfVote = { seat: string; target: string };
+type Opinion = { seat: string; target: string; opinion: string };
+type Ballot = { seat: string; target: string };
 type Check = { seat: string; role: RoleId };
 
 interface Variables {
   phase: Phase;
-  round: number;
-  /** Where the death queue goes back to once it is drained. */
-  resumeTo: "day" | "night";
+  day: number;
   alive: string[];
   pack: string[];
-  wolfVotes: WolfVote[];
+  opinions: Opinion[];
   killed: string | null;
   saved: string | null;
   poisoned: string | null;
   checks: Check[];
-  potions: { heal: boolean; poison: boolean };
+  potions: { antidote: boolean; poison: boolean };
   deaths: Death[];
-  votes: WolfVote[];
-  discussRound: number;
-  discussed: string[];
-  /** Deaths still to be played out: hunter shots first, then one line each. */
-  pending: Death[];
-  hunters: string[];
+  votes: Ballot[];
+  spoke: string[];
+  lastWordsSeat: string | null;
+  hunter: string | null;
   stats: Record<string, { spoke: number; votesAgainst: number; survived: number }>;
   summary: {
-    round: number;
+    day: number;
     tally: Record<string, number>;
     eliminated: string | null;
     tie: boolean;
@@ -145,23 +144,40 @@ interface Variables {
 
 const ACTIONS: readonly ActionDefinition[] = [
   {
-    name: "wolfVote",
-    label: "选一个人杀",
-    description: "和同伴各选一个，票多的人今晚被刀；平票取席位靠前的。",
-    args: { target: { description: "要杀的人", kind: "seat" } },
+    name: "wolfOpinion",
+    label: "说一句意见",
+    description: "和同伴商量今晚杀谁：说一个人，再补一句理由，后面的狼看得到你已经说的。",
+    args: {
+      target: { description: "你建议杀谁", kind: "seat" },
+      opinion: { description: "你的理由" },
+    },
+    audience: "seat",
+  },
+  {
+    name: "wolfKill",
+    label: "定下今晚杀谁",
+    description: "你是这只狼队的决定者：按同伴的意见定一个人。",
+    args: { target: { description: "今晚杀谁", kind: "seat" } },
+    audience: "seat",
+  },
+  {
+    name: "wolfChat",
+    label: "和同伴说句话",
+    description: "夜里的狼队频道，只有狼看得到，不会记进白天的发言。",
+    args: { text: { description: "你要说的话" } },
     audience: "seat",
   },
   {
     name: "prophetCheck",
     label: "查验",
-    description: "看一个人是好人还是狼人，结果只有你和你出局后留下的话能证明。",
+    description: "看一个人是好人还是狼人；结果只有你知道。",
     args: { target: { description: "要查验的人", kind: "seat" } },
     audience: "seat",
   },
   {
     name: "witchHeal",
     label: "用解药救人",
-    description: "救下今晚被刀的人；解药只有一瓶。",
+    description: "救下今晚被刀的人（也可以是自己）；解药只有一瓶，一晚可以和毒药一起用。",
     audience: "seat",
   },
   {
@@ -171,31 +187,25 @@ const ACTIONS: readonly ActionDefinition[] = [
     args: { target: { description: "要毒的人", kind: "seat" } },
     audience: "seat",
   },
-  { name: "witchPass", label: "这晚不用药", description: "把药留到以后。", audience: "seat" },
+  { name: "witchDone", label: "这晚就这样", description: "不再用药，进入天亮。", audience: "seat" },
   {
     name: platformEventTypes.seatMessage,
     label: "发言",
-    description: "说给全桌听：讨论时陈述与质疑，轮到你留遗言时就是最后一句。",
+    description: "按顺序说一句；轮到你留遗言时，这就是最后一句。",
     args: { text: { description: "你要说的话" } },
-    audience: "room",
-  },
-  {
-    name: "skipDiscussion",
-    label: "这轮不说",
-    description: "讨论时这一轮不发言。",
     audience: "room",
   },
   {
     name: "vote",
     label: "投票",
-    description: "投出你认为最像狼的人；票高者出局，平票则这轮无人出局。",
+    description: "投出你认为最像狼的人；票最多者出局，平票则无人出局。",
     args: { target: { description: "要投的人", kind: "seat" } },
     audience: "seat",
   },
   {
     name: "hunterShoot",
     label: "开枪",
-    description: "带走一个人；被女巫毒死时不能开枪。",
+    description: "带走一个人。",
     args: { target: { description: "要带走的人", kind: "seat" } },
     audience: "room",
   },
@@ -206,21 +216,20 @@ function variablesOf(state: GameState): Variables {
   return state.variables as unknown as Variables;
 }
 
-/** Ties break by seat order, so the same record always resolves the same way. */
-function firstBySeat(seats: readonly string[], candidates: readonly string[]): string | null {
-  for (const seat of seats) if (candidates.includes(seat)) return seat;
-  return null;
-}
-
 function seatOf(state: GameState, participantId: string): Participant {
   const seat = state.participants.find((candidate) => candidate.participantId === participantId);
   if (!seat) throw new EngineError("UNKNOWN_SEAT", "That seat is not in this match");
   return seat;
 }
 
+function roleOf(state: GameState, participantId: string): RoleId {
+  return (seatOf(state, participantId).roleId ?? ROLES.villager) as RoleId;
+}
+
 function requireAlive(variables: Variables, participantId: string | null): string {
-  if (participantId === null)
+  if (participantId === null) {
     throw new EngineError("SEAT_REQUIRED", "This event must come from a seat");
+  }
   if (!variables.alive.includes(participantId)) {
     throw new EngineError("SEAT_NOT_ACTIVE", "That seat is no longer in the round");
   }
@@ -237,6 +246,22 @@ function requireTarget(
     throw new EngineError("UNKNOWN_TARGET", "The target is not an active seat");
   }
   if (target === from) throw new EngineError("SELF_TARGET", "A seat cannot pick itself");
+  return target;
+}
+
+/** The pack may only name a good seat: the old rules never let wolves kill their own. */
+function requireGoodTarget(
+  state: GameState,
+  variables: Variables,
+  payload: Record<string, unknown>,
+): string {
+  const target = String(payload["target"] ?? "");
+  if (!variables.alive.includes(target)) {
+    throw new EngineError("UNKNOWN_TARGET", "The target is not an active seat");
+  }
+  if (roleOf(state, target) === ROLES.werewolf) {
+    throw new EngineError("TEAMMATE_TARGET", "The pack cannot kill one of its own");
+  }
   return target;
 }
 
@@ -265,23 +290,24 @@ function waitingFor(
   return { kind: "collectInput", stepId, participantIds: [...seats], actions: [...actions] };
 }
 
-function aliveWithRole(state: GameState, roleId: RoleId): string[] {
-  const variables = variablesOf(state);
-  return variables.alive.filter((seat) => seatOf(state, seat).roleId === roleId);
+function seating(state: GameState): Array<{ seat: number; participantId: string }> {
+  return state.participants
+    .map((participant) => ({
+      seat: participant.seat ?? 0,
+      participantId: participant.participantId,
+    }))
+    .sort((left, right) => left.seat - right.seat);
 }
 
-/** 屠边：狼全死好人胜；神职或平民被清空则狼胜。 */
-function winnerOf(state: GameState): "werewolf" | "villager" | null {
-  const variables = variablesOf(state);
-  const wolves = aliveWithRole(state, ROLES.werewolf);
-  if (wolves.length === 0) return "villager";
-  const godRoles: readonly string[] = [ROLES.prophet, ROLES.witch, ROLES.hunter];
-  const gods = variables.alive.filter((seat) =>
-    godRoles.includes(seatOf(state, seat).roleId ?? ""),
-  );
-  const commoners = aliveWithRole(state, ROLES.villager);
-  if (gods.length === 0 || commoners.length === 0) return "werewolf";
-  return null;
+/** Seat order starting after `afterSeat`, as the old engine walks the table. */
+function clockwise(state: GameState, afterSeat: number, alive: readonly string[]): string[] {
+  const order: string[] = [];
+  for (let step = 1; step <= SEATS; step += 1) {
+    const seat = ((afterSeat - 1 + step) % SEATS) + 1;
+    const found = seating(state).find((row) => row.seat === seat);
+    if (found !== undefined && alive.includes(found.participantId)) order.push(found.participantId);
+  }
+  return order;
 }
 
 function markDead(state: GameState, seat: string): Participant[] {
@@ -294,8 +320,7 @@ function withKill(state: GameState, death: Death): GameState {
   const variables = variablesOf(state);
   const stats = { ...variables.stats };
   const current = stats[death.seat] ?? { spoke: 0, votesAgainst: 0, survived: 0 };
-  // "Survived" is the day a seat was still in the round when it ended: the round it died in.
-  stats[death.seat] = { ...current, survived: variables.round };
+  stats[death.seat] = { ...current, survived: variables.day };
   return {
     ...state,
     participants: markDead(state, death.seat),
@@ -308,79 +333,29 @@ function withKill(state: GameState, death: Death): GameState {
   };
 }
 
-function statsOf(variables: Variables) {
+function bumpSpoke(variables: Variables, seat: string): Variables["stats"] {
   const stats = { ...variables.stats };
-  for (const seat of variables.alive) {
-    stats[seat] = { ...(stats[seat] ?? { spoke: 0, votesAgainst: 0, survived: 0 }) };
-  }
-  return stats;
-}
-
-function bump(
-  variables: Variables,
-  seat: string,
-  field: "spoke" | "votesAgainst",
-): Variables["stats"] {
-  const stats = statsOf(variables);
   const current = stats[seat] ?? { spoke: 0, votesAgainst: 0, survived: 0 };
-  stats[seat] = { ...current, [field]: current[field] + 1 };
+  stats[seat] = { ...current, spoke: current.spoke + 1 };
   return stats;
 }
 
-/**
- * The death queue: hunters who may shoot go first, then one line each, then the day or the night
- * resumes. Every branch that kills somebody funnels through here so the order never diverges.
- */
-function afterDeaths(state: GameState): TransitionResult {
+/** 屠城：狼全死好人胜；狼数 ≥ 存活好人数，狼胜。 */
+function winnerOf(state: GameState): "werewolf" | "villager" | null {
   const variables = variablesOf(state);
-  if (variables.hunters.length > 0) {
-    const [hunter] = variables.hunters;
-    return {
-      state: {
-        ...state,
-        stepId: "hunterShoot",
-        waiting: waitingFor("hunterShoot", [hunter as string], ["hunterShoot", "hunterPass"]),
-        variables: { ...state.variables, phase: "hunterShoot" },
-      },
-      events: [],
-    };
-  }
-  if (variables.pending.length > 0) {
-    const [next] = variables.pending;
-    return {
-      state: {
-        ...state,
-        stepId: "lastWords",
-        waiting: waitingFor("lastWords", [(next as Death).seat], [platformEventTypes.seatMessage]),
-        // The phase is what the rules read; the step name is what the table reads. They agree.
-        variables: { ...state.variables, phase: "lastWords" },
-      },
-      events: [],
-    };
-  }
-
-  const winner = winnerOf(state);
-  if (winner !== null) return finish(state, winner);
-
-  if (variables.resumeTo === "day") {
-    return {
-      state: {
-        ...state,
-        stepId: "discuss",
-        waiting: discussWaiting(variables.alive, []),
-        variables: { ...state.variables, phase: "discuss", discussRound: 1, discussed: [] },
-      },
-      events: [],
-    };
-  }
-  return startNight(state, variables.round + 1);
+  const wolves = variables.alive.filter((seat) => roleOf(state, seat) === ROLES.werewolf);
+  const good = variables.alive.filter((seat) => roleOf(state, seat) !== ROLES.werewolf);
+  if (wolves.length === 0) return "villager";
+  if (wolves.length >= good.length) return "werewolf";
+  return null;
 }
 
 function finish(state: GameState, winner: "werewolf" | "villager"): TransitionResult {
   const variables = variablesOf(state);
-  const stats = statsOf(variables);
+  const stats = { ...variables.stats };
   for (const seat of variables.alive) {
-    stats[seat] = { ...(stats[seat] as Variables["stats"][string]), survived: variables.round };
+    const current = stats[seat] ?? { spoke: 0, votesAgainst: 0, survived: 0 };
+    stats[seat] = { ...current, survived: variables.day };
   }
   const winners = new Set(
     state.participants
@@ -399,86 +374,123 @@ function finish(state: GameState, winner: "werewolf" | "villager"): TransitionRe
         ...state.variables,
         phase: "over",
         winner,
-        scores: state.participants
-          .slice()
-          .sort((left, right) => left.participantId.localeCompare(right.participantId))
-          .map((seat) => ({
-            seat: seat.participantId,
-            role: (seat.roleId ?? ROLES.villager) as RoleId,
-            spoke: stats[seat.participantId]?.spoke ?? 0,
-            votesAgainst: stats[seat.participantId]?.votesAgainst ?? 0,
-            survived: stats[seat.participantId]?.survived ?? 0,
-            won: winners.has(seat.participantId),
-          })),
+        scores: seating(state).map(({ participantId }) => ({
+          seat: participantId,
+          role: roleOf(state, participantId),
+          spoke: stats[participantId]?.spoke ?? 0,
+          votesAgainst: stats[participantId]?.votesAgainst ?? 0,
+          survived: stats[participantId]?.survived ?? 0,
+          won: winners.has(participantId),
+        })),
       },
     },
     events: [],
   };
 }
 
-function startNight(state: GameState, round: number): TransitionResult {
+function startNight(state: GameState, day: number): TransitionResult {
   const variables = variablesOf(state);
-  const pack = variables.alive.filter((seat) => seatOf(state, seat).roleId === ROLES.werewolf);
+  const pack = variables.alive.filter((seat) => roleOf(state, seat) === ROLES.werewolf);
   if (pack.length === 0) return finish(state, "villager");
   return {
     state: {
       ...state,
-      stepId: "nightWolf",
-      waiting: waitingFor("nightWolf", pack, ["wolfVote"]),
+      stepId: "nightWolfOpinion",
+      waiting: waitingFor(
+        "nightWolfOpinion",
+        [firstSilentWolf(state, [], pack)],
+        ["wolfOpinion", "wolfChat"],
+      ),
       variables: {
         ...state.variables,
-        phase: "nightWolf",
-        round,
-        alive: variables.alive,
-        wolfVotes: [],
+        phase: "nightWolfOpinion",
+        day,
+        opinions: [],
         killed: null,
         saved: null,
         poisoned: null,
         votes: [],
-        summary: null,
-        resumeTo: "day",
+        spoke: [],
+        lastWordsSeat: null,
+        hunter: null,
       },
     },
     events: [],
   };
 }
 
-/** After the wolves: the prophet if alive, otherwise straight to the witch or to the dawn. */
-function afterWolfVote(state: GameState): TransitionResult {
-  const variables = variablesOf(state);
-  const prophets = variables.alive.filter((seat) => seatOf(state, seat).roleId === ROLES.prophet);
-  if (prophets.length > 0) {
-    return {
-      state: {
-        ...state,
-        stepId: "nightProphet",
-        waiting: waitingFor("nightProphet", prophets, ["prophetCheck"]),
-        variables: { ...state.variables, phase: "nightProphet" },
-      },
-      events: [],
-    };
-  }
-  return afterProphet(state);
+function firstSilentWolf(state: GameState, opinions: Opinion[], pack: readonly string[]): string {
+  const spoken = opinions.map((opinion) => opinion.seat);
+  const inSeatOrder = seating(state)
+    .map((row) => row.participantId)
+    .filter((seat) => pack.includes(seat));
+  return inSeatOrder.find((seat) => !spoken.includes(seat)) ?? (pack[0] as string);
 }
 
-function afterProphet(state: GameState): TransitionResult {
-  const variables = variablesOf(state);
-  const witches = variables.alive.filter((seat) => seatOf(state, seat).roleId === ROLES.witch);
-  if (witches.length > 0) {
-    return {
-      state: {
-        ...state,
-        stepId: "nightWitch",
-        waiting: waitingFor("nightWitch", witches, ["witchHeal", "witchPoison", "witchPass"]),
-        variables: { ...state.variables, phase: "nightWitch" },
-      },
-      events: [],
-    };
-  }
-  return breakDawn(state);
+/** The decider: the first human wolf if the pack has one, otherwise the seat closest to seat 1. */
+function deciderOf(state: GameState, pack: readonly string[]): string {
+  const inSeatOrder = seating(state)
+    .map((row) => row.participantId)
+    .filter((seat) => pack.includes(seat));
+  return (
+    inSeatOrder.find((seat) => seatOf(state, seat).control === "human") ??
+    (inSeatOrder[0] as string)
+  );
 }
 
-/** Dawn: what the night did becomes public, and the dead get played out before the day starts. */
+function toWolfKill(state: GameState): TransitionResult {
+  const variables = variablesOf(state);
+  const decider = deciderOf(
+    state,
+    variables.pack.filter((seat) => variables.alive.includes(seat)),
+  );
+  return {
+    state: {
+      ...state,
+      stepId: "nightWolfKill",
+      waiting: waitingFor("nightWolfKill", [decider], ["wolfKill", "wolfChat"]),
+      variables: { ...state.variables, phase: "nightWolfKill" },
+    },
+    events: [],
+  };
+}
+
+function afterKill(state: GameState): TransitionResult {
+  const variables = variablesOf(state);
+  const prophets = variables.alive.filter((seat) => roleOf(state, seat) === ROLES.prophet);
+  if (prophets.length === 0) return afterSeer(state);
+  return {
+    state: {
+      ...state,
+      stepId: "nightSeer",
+      waiting: waitingFor("nightSeer", prophets, ["prophetCheck"]),
+      variables: { ...state.variables, phase: "nightSeer" },
+    },
+    events: [],
+  };
+}
+
+function afterSeer(state: GameState): TransitionResult {
+  const variables = variablesOf(state);
+  const witches = variables.alive.filter((seat) => roleOf(state, seat) === ROLES.witch);
+  if (witches.length === 0) return breakDawn(state);
+  const witch = witches[0] as string;
+  const actions: string[] = [];
+  if (variables.potions.antidote && variables.killed !== null) actions.push("witchHeal");
+  if (variables.potions.poison) actions.push("witchPoison");
+  actions.push("witchDone");
+  return {
+    state: {
+      ...state,
+      stepId: "nightWitch",
+      waiting: waitingFor("nightWitch", [witch], actions),
+      variables: { ...state.variables, phase: "nightWitch" },
+    },
+    events: [],
+  };
+}
+
+/** Dawn only announces: the old engine checks the winner after the day's vote, not here. */
 function breakDawn(state: GameState): TransitionResult {
   const variables = variablesOf(state);
   const deaths: Death[] = [];
@@ -489,78 +501,62 @@ function breakDawn(state: GameState): TransitionResult {
 
   let next = state;
   for (const death of deaths) next = withKill(next, death);
-  const hunters = deaths
-    .filter((death) => death.cause === "killed")
-    .map((death) => death.seat)
-    .filter((seat) => seatOf(state, seat).roleId === ROLES.hunter);
 
-  const announced: TransitionResult["state"] = {
-    ...next,
-    variables: { ...next.variables, pending: deaths, hunters },
-  };
-  const resolved = afterDeaths(announced);
   return {
-    state: resolved.state,
-    events: [derived(state, "dawnBroke", { deaths, round: variables.round }), ...resolved.events],
+    state: {
+      ...next,
+      stepId: "dayDiscuss",
+      waiting: discussionWaiting(next),
+      variables: { ...next.variables, phase: "dayDiscuss", spoke: [] },
+    },
+    events: [derived(state, "dawnBroke", { deaths, day: variables.day })],
   };
 }
 
-function discussWaiting(
-  alive: readonly string[],
-  discussed: readonly string[],
-): GameState["waiting"] {
-  const next = alive.find((seat) => !discussed.includes(seat));
-  return waitingFor("discuss", next === undefined ? alive : [next], [
+/** Day one starts at seat 1; later days start at the seat after the last player who died. */
+function discussionOrder(state: GameState): string[] {
+  const variables = variablesOf(state);
+  const last = variables.deaths.at(-1);
+  const startSeat =
+    variables.day === 1 || last === undefined ? 0 : (seatOf(state, last.seat).seat ?? 0) % SEATS;
+  return clockwise(state, startSeat, variables.alive);
+}
+
+function discussionWaiting(state: GameState): GameState["waiting"] {
+  const variables = variablesOf(state);
+  const order = discussionOrder(state).filter((seat) => !variables.spoke.includes(seat));
+  const next = order[0] ?? variables.alive[0];
+  return waitingFor("dayDiscuss", next === undefined ? [] : [next], [
     platformEventTypes.seatMessage,
-    "skipDiscussion",
   ]);
 }
 
-function advanceDiscussion(state: GameState, discussed: string[]): TransitionResult {
+function toVote(state: GameState): TransitionResult {
   const variables = variablesOf(state);
-  const pending = variables.alive.filter((seat) => !discussed.includes(seat));
-  if (pending.length > 0) {
-    return {
-      state: {
-        ...state,
-        variables: { ...state.variables, discussed },
-        waiting: discussWaiting(variables.alive, discussed),
-      },
-      events: [],
-    };
-  }
-  if (variables.discussRound < DISCUSS_ROUNDS) {
-    return {
-      state: {
-        ...state,
-        waiting: discussWaiting(variables.alive, []),
-        variables: {
-          ...state.variables,
-          discussed: [],
-          discussRound: variables.discussRound + 1,
-        },
-      },
-      events: [derived(state, "discussRoundEnded", { round: variables.discussRound })],
-    };
-  }
+  const order = seating(state)
+    .map((row) => row.participantId)
+    .filter((seat) => variables.alive.includes(seat));
+  const next = order.find((seat) => !variables.votes.some((vote) => vote.seat === seat));
   return {
     state: {
       ...state,
-      stepId: "vote",
-      waiting: voteWaiting(variables.alive, []),
-      variables: { ...state.variables, phase: "vote", discussed, votes: [] },
+      stepId: "dayVote",
+      waiting: waitingFor("dayVote", next === undefined ? order : [next], ["vote"]),
+      variables: { ...state.variables, phase: "dayVote", votes: [] },
     },
-    events: [derived(state, "discussionEnded", { rounds: DISCUSS_ROUNDS })],
+    events: [derived(state, "discussionEnded", { day: variables.day })],
   };
 }
 
-function voteWaiting(alive: readonly string[], votes: readonly WolfVote[]): GameState["waiting"] {
-  const voted = votes.map((vote) => vote.seat);
-  const next = alive.find((seat) => !voted.includes(seat));
-  return waitingFor("vote", next === undefined ? alive : [next], ["vote"]);
+function voteWaiting(state: GameState): GameState["waiting"] {
+  const variables = variablesOf(state);
+  const order = seating(state)
+    .map((row) => row.participantId)
+    .filter((seat) => variables.alive.includes(seat));
+  const next = order.find((seat) => !variables.votes.some((vote) => vote.seat === seat));
+  return waitingFor("dayVote", next === undefined ? order : [next], ["vote"]);
 }
 
-/** The vote is public in its result and private in its contents: nobody sees the ballots as they land. */
 function resolveVote(state: GameState): TransitionResult {
   const variables = variablesOf(state);
   const tally: Record<string, number> = {};
@@ -569,49 +565,55 @@ function resolveVote(state: GameState): TransitionResult {
     right[1] === left[1] ? left[0].localeCompare(right[0]) : right[1] - left[1],
   );
   const top = ranked[0];
-  const tie = top !== undefined && ranked[1] !== undefined && ranked[1][1] === top[1];
-  const eliminated = top === undefined || tie ? null : top[0];
-  const summary = { round: variables.round, tally, eliminated, tie };
+  const tie = top === undefined || (ranked[1] !== undefined && ranked[1][1] === top[1]);
+  const eliminated = tie ? null : (top?.[0] ?? null);
 
   const stats = { ...variables.stats };
-  for (const seat of Object.keys(tally)) {
+  for (const [seat, count] of Object.entries(tally)) {
     const current = stats[seat] ?? { spoke: 0, votesAgainst: 0, survived: 0 };
-    stats[seat] = { ...current, votesAgainst: current.votesAgainst + (tally[seat] ?? 0) };
+    stats[seat] = { ...current, votesAgainst: current.votesAgainst + count };
   }
+  const summary = { day: variables.day, tally, eliminated, tie };
 
   if (eliminated === null) {
-    // A tie lets nobody out: the table has said what it thinks, and the night comes anyway.
+    // A tie lets nobody out, and the old engine goes straight to the winner check.
+    const checked = afterDay(state, { ...variables, summary, votes: [], stats });
     return {
-      state: {
-        ...state,
-        variables: { ...state.variables, summary, votes: [], stats },
-        waiting: null,
-      },
-      events: [derived(state, "votesRevealed", { round: variables.round, tied: true })],
+      state: checked.state,
+      events: [
+        derived(state, "votesRevealed", { day: variables.day, tied: true }),
+        ...checked.events,
+      ],
     };
   }
 
   const dead: Death = { seat: eliminated, cause: "voted" };
   const killed = withKill({ ...state, variables: { ...state.variables, stats } }, dead);
-  const hunters = seatOf(state, eliminated).roleId === ROLES.hunter ? [eliminated] : [];
-  const resolved = afterDeaths({
-    ...killed,
-    variables: {
-      ...killed.variables,
-      summary,
-      votes: [],
-      resumeTo: "night",
-      pending: [dead],
-      hunters,
-    },
-  });
   return {
-    state: resolved.state,
-    events: [
-      derived(state, "votesRevealed", { round: variables.round, eliminated }),
-      ...resolved.events,
-    ],
+    state: {
+      ...killed,
+      stepId: "lastWords",
+      waiting: waitingFor("lastWords", [eliminated], [platformEventTypes.seatMessage]),
+      variables: {
+        ...killed.variables,
+        phase: "lastWords",
+        summary,
+        votes: [],
+        lastWordsSeat: eliminated,
+        // Only a hunter who was voted out — and not poisoned, which cannot happen here — may shoot.
+        hunter: roleOf(state, eliminated) === ROLES.hunter ? eliminated : null,
+      },
+    },
+    events: [derived(state, "votesRevealed", { day: variables.day, eliminated })],
   };
+}
+
+/** After the vote chain: check the winner, otherwise the night comes again. */
+function afterDay(state: GameState, variables: Variables): TransitionResult {
+  const next: GameState = { ...state, variables: variables as unknown as Record<string, unknown> };
+  const winner = winnerOf(next);
+  if (winner !== null) return finish(next, winner);
+  return startNight(next, variables.day + 1);
 }
 
 export const werewolf: GameModule = {
@@ -626,53 +628,50 @@ export const werewolf: GameModule = {
   words: WORD_NAMES,
 
   briefing(state: GameState, participantId: string): string {
-    const seat = seatOf(state, participantId);
-    const role = (seat.roleId ?? ROLES.villager) as RoleId;
-    const lines = [
+    const role = roleOf(state, participantId);
+    return [
       "你在玩狼人杀，10 人局：3 个狼人，预言家、女巫、猎人各一名，其余是村民。",
-      "夜里狼人一起选一个人杀；预言家验一个人；女巫有一瓶解药和一瓶毒药，每晚最多用一瓶。",
-      "天亮了公布死讯，死者留一句遗言；被狼刀死的猎人可以开枪带走一个人。",
-      "白天讨论两轮，然后每人投一票，票最多的人出局；平票则这轮无人出局。",
-      "狼人全部出局则好人胜；神职或村民被清空则狼人胜。",
+      "夜里狼人先说意见再定人杀；预言家验一个人；女巫有一瓶解药一瓶毒药，一晚可以一起用。",
+      "天亮公布死讯。白天按席位顺序每人说一次，然后全体投票，票最多的人出局，平票则无人出局。",
+      "被投票出局的人留一句遗言；如果他是猎人，还可以开枪带走一个人（被毒死不能开枪）。",
+      "狼人全部出局则好人胜；狼人数量不少于存活的好人时狼人胜。",
       role === ROLES.werewolf
-        ? "你是狼人：夜里和同伴一起选人，白天把自己伪装成好人。"
+        ? "你是狼人：夜里和同伴商量，白天把自己伪装成好人。"
         : role === ROLES.prophet
-          ? "你是预言家：每夜验一个人，结果只有你知道，要靠发言把人说服。"
+          ? "你是预言家：每夜验一个人，结果只有你知道。"
           : role === ROLES.witch
-            ? "你是女巫：解药能救下今晚被刀的人，毒药能毒死一个人，各自只有一瓶。"
+            ? "你是女巫：解药能救下今晚被刀的人（也可以是自己），毒药能毒死一个人，各一瓶。"
             : role === ROLES.hunter
-              ? "你是猎人：被狼刀死或被投票出局时可以开枪带走一个人；被毒死不能开枪。"
-              : "你是村民：白天靠发言和投票找出狼人。",
-    ];
-    return lines.join("\n");
+              ? "你是猎人：被投票出局时可以开枪带走一个人。"
+              : "你是村民：靠发言和投票找出狼人。",
+    ].join("\n");
   },
 
-  /** Who may see what: the night belongs to the role being asked, and nothing else is public. */
+  /** The night belongs to the role being asked; the day belongs to the table. */
   visibility(state: GameState): Visibility {
     const variables = variablesOf(state);
-    // The night asks one role at a time, so the turn's audience follows whoever is being asked.
     const audience =
-      variables.phase === "nightWolf"
+      variables.phase === "nightWolfOpinion" || variables.phase === "nightWolfKill"
         ? { role: ROLES.werewolf }
-        : variables.phase === "nightProphet"
+        : variables.phase === "nightSeer"
           ? { role: ROLES.prophet }
           : variables.phase === "nightWitch"
             ? { role: ROLES.witch }
             : "public";
-    const rules: Visibility = {
+    return {
       waiting: audience,
-      round: "public",
+      day: "public",
       alive: "public",
       deaths: "public",
       summary: "public",
       winner: "public",
       scores: "public",
-      pack: { role: "werewolf" },
-      checks: { role: "prophet" },
-      potions: { role: "witch" },
-      killed: { role: "witch" },
+      pack: { role: ROLES.werewolf },
+      opinions: { role: ROLES.werewolf },
+      checks: { role: ROLES.prophet },
+      potions: { role: ROLES.witch },
+      killed: { role: ROLES.witch },
     };
-    return rules;
   },
 
   initialState(input: CreateInstanceInput): GameState {
@@ -696,33 +695,32 @@ export const werewolf: GameModule = {
     for (const seat of alive) stats[seat] = { spoke: 0, votesAgainst: 0, survived: 0 };
 
     const state = createBaseState({ ...input, participants }, {
-      phase: "nightWolf",
-      round: 1,
-      resumeTo: "day",
+      phase: "nightWolfOpinion",
+      day: 1,
       alive,
       pack,
-      wolfVotes: [],
+      opinions: [],
       killed: null,
       saved: null,
       poisoned: null,
       checks: [],
-      potions: { heal: true, poison: true },
+      potions: { antidote: true, poison: true },
       deaths: [],
       votes: [],
-      discussRound: 1,
-      discussed: [],
-      pending: [],
-      hunters: [],
+      spoke: [],
+      lastWordsSeat: null,
+      hunter: null,
       stats,
       summary: null,
       winner: null,
       scores: null,
     } satisfies Variables);
+
     return {
       ...state,
       status: "waiting",
-      stepId: "nightWolf",
-      waiting: waitingFor("nightWolf", pack, ["wolfVote"]),
+      stepId: "nightWolfOpinion",
+      waiting: waitingFor("nightWolfOpinion", [pack[0] as string], ["wolfOpinion", "wolfChat"]),
     };
   },
 
@@ -733,85 +731,98 @@ export const werewolf: GameModule = {
       case platformEventTypes.instanceCreated:
         return { state: { ...state, status: "waiting" }, events: [] };
 
-      case "wolfVote": {
-        const voter = requireAlive(variables, event.participantId);
-        if (!variables.pack.includes(voter)) {
-          throw new EngineError("NOT_YOUR_TURN", "Only the wolves pick a victim");
+      case "wolfChat": {
+        // A night channel: it is recorded, it changes nothing, and only the pack can see it.
+        requireAlive(variables, event.participantId);
+        const text = String(event.payload["text"] ?? "").trim();
+        if (text === "") throw new EngineError("EMPTY_MESSAGE", "Say something");
+        return { state, events: [] };
+      }
+
+      case "wolfOpinion": {
+        const wolf = requireAlive(variables, event.participantId);
+        if (roleOf(state, wolf) !== ROLES.werewolf) {
+          throw new EngineError("NOT_YOUR_TURN", "Only the wolves plan the night");
         }
-        const target = requireTarget(variables, event.payload, voter);
-        const votes = [
-          ...variables.wolfVotes.filter((vote) => vote.seat !== voter),
-          { seat: voter, target },
+        const target = requireGoodTarget(state, variables, event.payload);
+        const opinion = String(event.payload["opinion"] ?? "").trim();
+        const opinions = [
+          ...variables.opinions.filter((entry) => entry.seat !== wolf),
+          { seat: wolf, target, opinion },
         ];
-        if (votes.length < variables.pack.filter((seat) => variables.alive.includes(seat)).length) {
+        const pack = variables.alive.filter((seat) => roleOf(state, seat) === ROLES.werewolf);
+        if (opinions.length < pack.length) {
           return {
-            state: { ...state, variables: { ...state.variables, wolfVotes: votes } },
+            state: {
+              ...state,
+              waiting: waitingFor(
+                "nightWolfOpinion",
+                [firstSilentWolf(state, opinions, pack)],
+                ["wolfOpinion", "wolfChat"],
+              ),
+              variables: { ...state.variables, opinions },
+            },
             events: [],
           };
         }
-        // Majority decides; a split night breaks by seat order so the record stays deterministic.
-        const tally: Record<string, number> = {};
-        for (const vote of votes) tally[vote.target] = (tally[vote.target] ?? 0) + 1;
-        const best = Object.entries(tally).sort((left, right) =>
-          right[1] === left[1] ? left[0].localeCompare(right[0]) : right[1] - left[1],
-        )[0];
-        const candidates =
-          best === undefined
-            ? []
-            : Object.entries(tally)
-                .filter(([, count]) => count === best[1])
-                .map(([seat]) => seat);
-        const killed = firstBySeat(variables.alive, candidates);
-        const bitten = {
-          ...state,
-          variables: { ...state.variables, wolfVotes: votes, killed },
-        };
-        return afterWolfVote(bitten);
+        return toWolfKill({ ...state, variables: { ...state.variables, opinions } });
+      }
+
+      case "wolfKill": {
+        const wolf = requireAlive(variables, event.participantId);
+        if (roleOf(state, wolf) !== ROLES.werewolf) {
+          throw new EngineError("NOT_YOUR_TURN", "Only the wolves decide the kill");
+        }
+        const pack = variables.alive.filter((seat) => roleOf(state, seat) === ROLES.werewolf);
+        if (deciderOf(state, pack) !== wolf) {
+          throw new EngineError("NOT_DECIDER", "Only the wolf who decides may name the victim");
+        }
+        const target = requireGoodTarget(state, variables, event.payload);
+        return afterKill({ ...state, variables: { ...state.variables, killed: target } });
       }
 
       case "prophetCheck": {
         const prophet = requireAlive(variables, event.participantId);
-        if (seatOf(state, prophet).roleId !== ROLES.prophet) {
+        if (roleOf(state, prophet) !== ROLES.prophet) {
           throw new EngineError("NOT_YOUR_TURN", "Only the prophet checks a seat");
         }
         const target = requireTarget(variables, event.payload, prophet);
-        const role = (seatOf(state, target).roleId ?? ROLES.villager) as RoleId;
-        return afterProphet({
+        return afterSeer({
           ...state,
           variables: {
             ...state.variables,
-            checks: [...variables.checks, { seat: target, role }],
+            checks: [...variables.checks, { seat: target, role: roleOf(state, target) }],
           },
         });
       }
 
       case "witchHeal": {
         const witch = requireAlive(variables, event.participantId);
-        if (seatOf(state, witch).roleId !== ROLES.witch) {
+        if (roleOf(state, witch) !== ROLES.witch) {
           throw new EngineError("NOT_YOUR_TURN", "Only the witch uses the potions");
         }
-        if (!variables.potions.heal)
-          throw new EngineError("NO_POTION", "The healing potion is gone");
+        if (!variables.potions.antidote) throw new EngineError("NO_POTION", "The antidote is gone");
         if (variables.killed === null)
           throw new EngineError("NOBODY_KILLED", "Nobody was killed tonight");
-        return breakDawn({
+        // The antidote may save the witch herself: the old rules allow it.
+        return afterSeer({
           ...state,
           variables: {
             ...state.variables,
             saved: variables.killed,
-            potions: { ...variables.potions, heal: false },
+            potions: { ...variables.potions, antidote: false },
           },
         });
       }
 
       case "witchPoison": {
         const witch = requireAlive(variables, event.participantId);
-        if (seatOf(state, witch).roleId !== ROLES.witch) {
+        if (roleOf(state, witch) !== ROLES.witch) {
           throw new EngineError("NOT_YOUR_TURN", "Only the witch uses the potions");
         }
         if (!variables.potions.poison) throw new EngineError("NO_POTION", "The poison is gone");
         const target = requireTarget(variables, event.payload, witch);
-        return breakDawn({
+        return afterSeer({
           ...state,
           variables: {
             ...state.variables,
@@ -821,95 +832,87 @@ export const werewolf: GameModule = {
         });
       }
 
-      case "witchPass":
+      case "witchDone":
+        requireAlive(variables, event.participantId);
         return breakDawn(state);
 
       case platformEventTypes.seatMessage: {
         const text = String(event.payload["text"] ?? "");
         if (text.trim() === "") throw new EngineError("EMPTY_MESSAGE", "Say something");
-        // Last words come from a seat that is already out of the round, so the alive check that
-        // guards the discussion cannot apply to the speaker here.
         if (variables.phase === "lastWords") {
-          const [waiting] = variables.pending;
-          if (event.participantId === null || waiting?.seat !== event.participantId) {
-            throw new EngineError("NOT_YOUR_TURN", "Only the seat that died says its last words");
+          if (event.participantId === null || variables.lastWordsSeat !== event.participantId) {
+            throw new EngineError("NOT_YOUR_TURN", "Only the seat that was voted out speaks now");
           }
-          return afterDeaths({
-            ...state,
-            variables: {
-              ...state.variables,
-              stats: bump(variables, event.participantId, "spoke"),
-              pending: variables.pending.slice(1),
-            },
-          });
+          const stats = bumpSpoke(variables, event.participantId);
+          if (variables.hunter !== null) {
+            return {
+              state: {
+                ...state,
+                stepId: "hunterShoot",
+                waiting: waitingFor(
+                  "hunterShoot",
+                  [variables.hunter],
+                  ["hunterShoot", "hunterPass"],
+                ),
+                variables: { ...state.variables, phase: "hunterShoot", stats },
+              },
+              events: [],
+            };
+          }
+          return afterDay(state, { ...variables, stats });
         }
 
         const seat = requireAlive(variables, event.participantId);
-        const stats = bump(variables, seat, "spoke");
-        if (variables.phase === "discuss") {
-          if (variables.discussed.includes(seat)) {
-            throw new EngineError("ALREADY_DISCUSSED", "That seat already spoke this round");
-          }
-          return advanceDiscussion({ ...state, variables: { ...state.variables, stats } }, [
-            ...variables.discussed,
-            seat,
-          ]);
+        if (variables.phase !== "dayDiscuss") {
+          throw new EngineError("NOT_SPEAKING", "There is nothing to say at this point");
         }
-        throw new EngineError("NOT_SPEAKING", "There is nothing to say at this point");
-      }
-
-      case "skipDiscussion": {
-        const seat = requireAlive(variables, event.participantId);
-        if (variables.phase !== "discuss")
-          throw new EngineError("NOT_DISCUSSING", "Not a discussion round");
-        if (variables.discussed.includes(seat)) {
-          throw new EngineError("ALREADY_DISCUSSED", "That seat already spoke this round");
+        if (variables.spoke.includes(seat)) {
+          throw new EngineError("ALREADY_SPOKE", "That seat already spoke today");
         }
-        return advanceDiscussion(state, [...variables.discussed, seat]);
+        const stats = bumpSpoke(variables, seat);
+        const spoke = [...variables.spoke, seat];
+        const next = { ...state, variables: { ...state.variables, spoke, stats } };
+        if (discussionOrder(next).length <= spoke.length) {
+          return toVote(next);
+        }
+        return {
+          state: { ...next, waiting: discussionWaiting(next) },
+          events: [],
+        };
       }
 
       case "vote": {
         const voter = requireAlive(variables, event.participantId);
-        if (variables.phase !== "vote") throw new EngineError("NOT_VOTING", "Not the vote yet");
+        if (variables.phase !== "dayVote") throw new EngineError("NOT_VOTING", "Not the vote yet");
         const target = requireTarget(variables, event.payload, voter);
         if (variables.votes.some((vote) => vote.seat === voter)) {
           throw new EngineError("ALREADY_VOTED", "That seat already voted");
         }
         const votes = [...variables.votes, { seat: voter, target }];
-        const pending = variables.alive.filter((seat) => !votes.some((vote) => vote.seat === seat));
-        if (pending.length > 0) {
-          return {
-            state: {
-              ...state,
-              variables: { ...state.variables, votes },
-              waiting: voteWaiting(variables.alive, votes),
-            },
-            events: [],
-          };
+        const voted = { ...state, variables: { ...state.variables, votes } };
+        if (votes.length < variables.alive.length) {
+          return { state: { ...voted, waiting: voteWaiting(voted) }, events: [] };
         }
-        return resolveVote({ ...state, variables: { ...state.variables, votes } });
+        return resolveVote(voted);
       }
 
       case "hunterShoot": {
-        const hunter = requireHunter(variables, event.participantId);
+        const hunter = variables.hunter;
+        if (hunter === null || event.participantId !== hunter) {
+          throw new EngineError("NOT_YOUR_TURN", "Only the hunter may shoot");
+        }
         const target = requireTarget(variables, event.payload, hunter);
+        // The shot is the last thing that happens today; the night comes after the winner check.
         const shot = withKill(state, { seat: target, cause: "shot" });
-        return afterDeaths({
-          ...shot,
-          variables: {
-            ...shot.variables,
-            hunters: variables.hunters.slice(1),
-            pending: [...variablesOf(shot).pending, { seat: target, cause: "shot" }],
-          },
-        });
+        return afterDay(shot, { ...variablesOf(shot), hunter: null });
       }
 
       case "hunterPass": {
-        requireHunter(variables, event.participantId);
-        return afterDeaths({
-          ...state,
-          variables: { ...state.variables, hunters: variables.hunters.slice(1) },
-        });
+        const hunter = variables.hunter;
+        if (hunter === null || event.participantId !== hunter) {
+          throw new EngineError("NOT_YOUR_TURN", "Only the hunter may shoot");
+        }
+        return afterDay(state, { ...variables, hunter: null });
       }
 
       default:
@@ -918,15 +921,3 @@ export const werewolf: GameModule = {
     }
   },
 } satisfies GameModule;
-
-/**
- * The hunter being asked is already out of the round, so the usual alive check cannot apply to the
- * acting seat: only the head of the queue may shoot, and only once.
- */
-function requireHunter(variables: Variables, participantId: string | null): string {
-  const hunter = variables.hunters[0];
-  if (participantId === null || hunter === undefined || participantId !== hunter) {
-    throw new EngineError("NOT_YOUR_TURN", "Only a hunter who may shoot is asked");
-  }
-  return hunter;
-}

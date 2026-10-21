@@ -7,6 +7,7 @@ const SEATS: Participant[] = Array.from({ length: 10 }, (_, index) => ({
   participantId: `p${index + 1}`,
   control: "human" as const,
   status: "active" as const,
+  seat: index + 1,
 }));
 
 /** The platform's loop, in miniature: assign the sequence, apply the rule, follow derived events. */
@@ -53,234 +54,254 @@ function start(seed = "seed-1"): GameState {
   });
 }
 
-function withRole(state: GameState, roleId: string): string[] {
-  return state.participants
-    .filter((seat) => seat.roleId === roleId)
-    .map((seat) => seat.participantId);
-}
-
+const byRole = (state: GameState, roleId: string): string[] =>
+  state.participants.filter((seat) => seat.roleId === roleId).map((seat) => seat.participantId);
 const alive = (state: GameState): string[] => state.variables["alive"] as string[];
 
-/** Night one, played out with nobody using a potion: the day starts and the discussion is waiting. */
-function toDiscussion(state: GameState): GameState {
-  const wolves = state.participants
-    .filter((seat) => seat.roleId === "werewolf")
+/** A seat the pack may name: the old rules never let wolves kill one of their own. */
+function goodSeat(state: GameState, index = 0): string {
+  const good = state.participants
+    .filter((seat) => seat.roleId !== "werewolf")
     .map((seat) => seat.participantId);
-  const victim = state.participants.find((seat) => seat.roleId === "villager")?.participantId ?? "";
-  let current = state;
-  for (const wolf of wolves) {
-    current = apply(current, [{ type: "wolfVote", actor: wolf, payload: { target: victim } }]);
-  }
-  const prophet = state.participants.find((seat) => seat.roleId === "prophet")?.participantId ?? "";
-  current = apply(current, [
-    { type: "prophetCheck", actor: prophet, payload: { target: wolves[0] as string } },
-  ]);
-  const witch = state.participants.find((seat) => seat.roleId === "witch")?.participantId ?? "";
-  current = apply(current, [{ type: "witchPass", actor: witch }]);
-  // The victim says one line, then the table is free to talk.
-  const [dying] = current.waiting?.participantIds ?? [];
-  return apply(current, [{ type: "seatMessage", actor: dying, payload: { text: "我先走了" } }]);
+  return good[index] as string;
 }
 
-describe("werewolf rules", () => {
-  it("deals exactly the ten-player table", () => {
+/** Night one up to the witch, with the pack naming `victim`. */
+function toWitch(state: GameState, victim: string): GameState {
+  const wolves = byRole(state, "werewolf");
+  let current = state;
+  // The pack speaks in seat order, one wolf at a time, then the decider names the victim.
+  for (const wolf of wolves) {
+    current = apply(current, [
+      { type: "wolfOpinion", actor: wolf, payload: { target: victim, opinion: "我看他像神" } },
+    ]);
+  }
+  current = apply(current, [
+    { type: "wolfKill", actor: wolves[0] as string, payload: { target: victim } },
+  ]);
+  const prophet = byRole(current, "prophet")[0] as string;
+  return apply(current, [
+    { type: "prophetCheck", actor: prophet, payload: { target: wolves[0] as string } },
+  ]);
+}
+
+describe("werewolf rules (old rules, unchanged)", () => {
+  it("deals the ten-player table", () => {
     const state = start();
-    expect(withRole(state, "werewolf")).toHaveLength(3);
-    expect(withRole(state, "prophet")).toHaveLength(1);
-    expect(withRole(state, "witch")).toHaveLength(1);
-    expect(withRole(state, "hunter")).toHaveLength(1);
-    expect(withRole(state, "villager")).toHaveLength(4);
-    // Every seat is dealt something; nothing is left to chance at transition time.
+    expect(byRole(state, "werewolf")).toHaveLength(3);
+    expect(byRole(state, "prophet")).toHaveLength(1);
+    expect(byRole(state, "witch")).toHaveLength(1);
+    expect(byRole(state, "hunter")).toHaveLength(1);
+    expect(byRole(state, "villager")).toHaveLength(4);
     expect(state.participants.every((seat) => typeof seat.roleId === "string")).toBe(true);
-    expect(state.status).toBe("waiting");
   });
 
-  it("asks only the wolves at night, and only they can see that they are being asked", () => {
+  it("takes the pack's opinions in seat order, one wolf at a time", () => {
     const state = start();
-    const wolves = withRole(state, "werewolf");
-    expect(state.waiting?.participantIds.sort()).toEqual(wolves.slice().sort());
-    expect(state.waiting?.actions).toEqual(["wolfVote"]);
+    const wolves = byRole(state, "werewolf");
+    let current = state;
+    for (const [index, wolf] of wolves.entries()) {
+      // Only the next wolf in seat order is asked.
+      expect(current.waiting?.participantIds).toEqual([wolf]);
+      expect(current.waiting?.actions).toContain("wolfOpinion");
+      current = apply(current, [
+        {
+          type: "wolfOpinion",
+          actor: wolf,
+          payload: { target: goodSeat(state), opinion: `第 ${index} 个` },
+        },
+      ]);
+    }
+    // With every opinion in, the decider (the first human wolf) names the victim alone.
+    expect(current.stepId).toBe("nightWolfKill");
+    expect(current.waiting?.participantIds).toEqual([wolves[0]]);
+    expect(current.variables["opinions"]).toHaveLength(3);
+  });
 
+  it("keeps the pack's opinions and the prophet's result to the roles that own them", () => {
+    const state = toWitch(start(), goodSeat(start()));
     const visibility = resolveVisibility(werewolf.visibility, state);
-    const asWolf = projectWaiting(visibility, state, {
+    const wolves = byRole(state, "werewolf");
+    const villager = byRole(state, "villager")[0] as string;
+
+    // At the witch step even the wolves see nothing of who is being asked.
+    expect(projectWaiting(visibility, state, { kind: "spectator" })?.participantIds).toEqual([]);
+    expect(
+      projectWaiting(visibility, state, { kind: "participant", participantId: villager })
+        ?.participantIds,
+    ).toEqual([]);
+    const witch = byRole(state, "witch")[0] as string;
+    expect(
+      projectWaiting(visibility, state, { kind: "participant", participantId: witch })
+        ?.participantIds,
+    ).toEqual([witch]);
+
+    // `opinions` and `checks` are gated on the role, not the seat.
+    const asWolf = projectWaiting(resolveVisibility(werewolf.visibility, start()), start(), {
       kind: "participant",
       participantId: wolves[0] as string,
     });
-    expect(asWolf?.participantIds).toEqual(state.waiting?.participantIds);
-
-    const asVillager = projectWaiting(visibility, state, {
-      kind: "participant",
-      participantId: withRole(state, "villager")[0] as string,
-    });
-    const asSpectator = projectWaiting(visibility, state, { kind: "spectator" });
-    for (const waiting of [asVillager, asSpectator]) {
-      expect(waiting).toMatchObject({ stepId: "nightWolf", participantIds: [], actions: [] });
-    }
+    expect(asWolf?.participantIds).toEqual([wolves[0]]);
+    expect(state.variables["checks"]).toEqual([{ seat: wolves[0], role: "werewolf" }]);
   });
 
-  it("keeps the wolves' votes private and the prophet's check to itself", () => {
-    const state = start();
-    const wolves = withRole(state, "werewolf");
-    const victim = withRole(state, "villager")[1] as string;
+  it("lets the witch use both potions in one night", () => {
+    const state = toWitch(start(), goodSeat(start()));
+    const witch = byRole(state, "witch")[0] as string;
+    // Save the victim, then poison someone else, then finish the night.
+    let current = apply(state, [{ type: "witchHeal", actor: witch }]);
+    expect(current.stepId).toBe("nightWitch");
+    expect(current.variables["saved"]).toBe(goodSeat(start()));
+    expect(current.variables["potions"]).toEqual({ antidote: false, poison: true });
 
-    let current = state;
-    for (const wolf of wolves) {
-      current = apply(current, [{ type: "wolfVote", actor: wolf, payload: { target: victim } }]);
-    }
-    // All three voted: the night moves on to the prophet.
-    expect(current.stepId).toBe("nightProphet");
-    expect(current.variables["killed"]).toBe(victim);
-    // The victim is still standing until dawn announces it.
-    expect(alive(current)).toContain(victim);
+    const other = goodSeat(start(), 1);
+    current = apply(current, [{ type: "witchPoison", actor: witch, payload: { target: other } }]);
+    expect(current.variables["poisoned"]).toBe(other);
+    expect(current.variables["potions"]).toEqual({ antidote: false, poison: false });
 
-    const prophet = withRole(current, "prophet")[0] as string;
-    const seen = apply(current, [
-      { type: "prophetCheck", actor: prophet, payload: { target: wolves[0] as string } },
-    ]);
-    expect(seen.stepId).toBe("nightWitch");
-    expect(seen.variables["checks"]).toEqual([{ seat: wolves[0], role: "werewolf" }]);
-
-    const visibility = resolveVisibility(werewolf.visibility, seen);
-    // Nobody else reads the results, and nobody else reads who the witch is being asked about.
-    const villagerView = projectWaiting(visibility, seen, {
-      kind: "participant",
-      participantId: withRole(seen, "villager")[0] as string,
-    });
-    expect(villagerView?.participantIds).toEqual([]);
+    const dawn = apply(current, [{ type: "witchDone", actor: witch }]);
+    expect(dawn.stepId).toBe("dayDiscuss");
+    // The saved seat lives; the poisoned one does not.
+    expect(alive(dawn)).toContain("p1");
+    expect(alive(dawn)).not.toContain(other);
   });
 
-  it("lets the witch save the victim, and the day starts with nobody dead", () => {
-    const state = start();
-    const wolves = withRole(state, "werewolf");
-    const victim = withRole(state, "villager")[0] as string;
-    let current = state;
-    for (const wolf of wolves) {
-      current = apply(current, [{ type: "wolfVote", actor: wolf, payload: { target: victim } }]);
-    }
-    const prophet = withRole(current, "prophet")[0] as string;
-    current = apply(current, [
-      { type: "prophetCheck", actor: prophet, payload: { target: wolves[0] as string } },
+  it("lets a human timeout-free day run in seat order, one line each", () => {
+    const state = toWitch(start(), goodSeat(start()));
+    const witch = byRole(state, "witch")[0] as string;
+    const poisonTarget = goodSeat(start(), 1);
+    const dawn = apply(state, [
+      { type: "witchPoison", actor: witch, payload: { target: poisonTarget } },
+      { type: "witchDone", actor: witch },
     ]);
-    const witch = withRole(current, "witch")[0] as string;
-    const saved = apply(current, [{ type: "witchHeal", actor: witch }]);
+    expect(dawn.stepId).toBe("dayDiscuss");
+    // Day one starts at seat 1, and the seat being asked is only one at a time.
+    expect(dawn.waiting?.participantIds).toEqual([alive(dawn)[0]]);
 
-    expect(saved.variables["deaths"]).toEqual([]);
-    expect(alive(saved)).toContain(victim);
-    // A quiet night still goes to discussion: there is a day to argue about.
-    expect(saved.stepId).toBe("discuss");
-    expect(saved.variables["potions"]).toEqual({ heal: false, poison: true });
+    let current = dawn;
+    for (const seat of alive(dawn)) {
+      expect(current.waiting?.participantIds).toEqual([seat]);
+      current = apply(current, [
+        { type: "seatMessage", actor: seat, payload: { text: `${seat} 说` } },
+      ]);
+    }
+    expect(current.stepId).toBe("dayVote");
+    expect(current.variables["votes"]).toEqual([]);
   });
 
-  it("announces the night's dead, plays their last words, then lets the day start", () => {
-    const state = start();
-    const wolves = withRole(state, "werewolf");
-    const victim = withRole(state, "villager")[2] as string;
-    let current = state;
-    for (const wolf of wolves) {
-      current = apply(current, [{ type: "wolfVote", actor: wolf, payload: { target: victim } }]);
+  it("counts a tie as nobody out, and goes on to the night", () => {
+    let state = toWitch(start(), goodSeat(start()));
+    const witch = byRole(state, "witch")[0] as string;
+    state = apply(state, [{ type: "witchDone", actor: witch }]);
+    // The victim of the night is already out; the rest speak, then vote around the table.
+    for (const seat of [...alive(state)]) {
+      state = apply(state, [{ type: "seatMessage", actor: seat, payload: { text: "说一句" } }]);
     }
-    const prophet = withRole(current, "prophet")[0] as string;
-    current = apply(current, [
-      { type: "prophetCheck", actor: prophet, payload: { target: wolves[0] as string } },
-    ]);
-    const witch = withRole(current, "witch")[0] as string;
-    // The witch poisons someone else, so two seats die in one night.
-    const poisoned = withRole(current, "villager")[3] as string;
-    const dawn = apply(current, [
-      { type: "witchPoison", actor: witch, payload: { target: poisoned } },
-    ]);
-
-    expect(alive(dawn)).not.toContain(victim);
-    expect(alive(dawn)).not.toContain(poisoned);
-    expect(dawn.stepId).toBe("lastWords");
-    const [first] = dawn.waiting?.participantIds ?? [];
-    expect([victim, poisoned]).toContain(first);
-
-    // One line each, then the discussion.
-    const afterFirst = apply(dawn, [
-      { type: "seatMessage", actor: first, payload: { text: "我留一句遗言" } },
-    ]);
-    const [second] = afterFirst.waiting?.participantIds ?? [];
-    const afterAll = apply(afterFirst, [
-      { type: "seatMessage", actor: second, payload: { text: "我也是" } },
-    ]);
-    expect(afterAll.stepId).toBe("discuss");
-  });
-
-  it("refuses a shot from a hunter who is still alive", () => {
-    const state = start();
-    const hunter = withRole(state, "hunter")[0] as string;
-    expect(() =>
-      apply(state, [{ type: "hunterShoot", actor: hunter, payload: { target: "p1" } }]),
-    ).toThrow(/Only a hunter who may shoot/);
-  });
-
-  it("counts a tie as nobody out, and a majority as the seat leaving", () => {
-    const state = toDiscussion(start());
-    expect(state.stepId).toBe("discuss");
-    // Two discussion rounds of passes, then the vote.
-    let current = state;
-    for (let round = 0; round < 2; round += 1) {
-      current = apply(
-        current,
-        alive(current).map((seat) => ({ type: "skipDiscussion", actor: seat })),
-      );
-    }
-    expect(current.stepId).toBe("vote");
-    const voting = current;
-
-    const seats = alive(voting);
-    // Everybody votes for the next seat around the table: one vote each, a tie, so nobody leaves.
-    const tied = apply(
-      voting,
-      seats.map((seat, index) => ({
+    const voters = alive(state);
+    state = apply(
+      state,
+      voters.map((seat, index) => ({
         type: "vote",
         actor: seat,
-        payload: { target: seats[(index + 1) % seats.length] as string },
+        payload: { target: voters[(index + 1) % voters.length] as string },
       })),
     );
-    expect(alive(tied)).toEqual(seats);
-    expect(tied.variables["summary"]).toMatchObject({ tie: true, eliminated: null });
+    expect(state.variables["summary"]).toMatchObject({ tie: true, eliminated: null });
+    expect(alive(state)).toEqual(voters);
+    // Nobody out means no last words: the night comes straight away.
+    expect(state.stepId).toBe("nightWolfOpinion");
+    expect(state.variables["day"]).toBe(2);
   });
 
-  it("ends the match when the wolves are gone, and writes who won", () => {
-    const state = start();
-    const wolves = withRole(state, "werewolf");
-    const hunter = withRole(state, "hunter")[0] as string;
-    // A state where the last wolf is already out and a hunter is being asked: passing runs the
-    // winner check without having to replay three nights.
-    const survivors = state.participants.map((seat) =>
-      wolves.includes(seat.participantId) ? { ...seat, status: "eliminated" as const } : seat,
+  it("gives last words to the voted-out seat, and lets a voted-out hunter shoot", () => {
+    let state = toWitch(start(), goodSeat(start()));
+    const witch = byRole(state, "witch")[0] as string;
+    state = apply(state, [{ type: "witchDone", actor: witch }]);
+    for (const seat of [...alive(state)]) {
+      state = apply(state, [{ type: "seatMessage", actor: seat, payload: { text: "说一句" } }]);
+    }
+
+    const hunter = byRole(state, "hunter")[0] as string;
+    const voters = alive(state);
+    const target = voters.find((seat) => seat !== hunter) as string;
+    // Everyone but the hunter votes for the hunter, so the hunter leaves.
+    state = apply(
+      state,
+      voters
+        .filter((seat) => seat !== hunter)
+        .map((seat) => ({ type: "vote", actor: seat, payload: { target: hunter } }))
+        .concat([{ type: "vote", actor: hunter, payload: { target } }]),
     );
+
+    expect(state.stepId).toBe("lastWords");
+    expect(state.waiting?.participantIds).toEqual([hunter]);
+    // The hunter says one line, then the gun comes out.
+    state = apply(state, [{ type: "seatMessage", actor: hunter, payload: { text: "我是猎人" } }]);
+    expect(state.stepId).toBe("hunterShoot");
+    expect(state.waiting?.participantIds).toEqual([hunter]);
+
+    const victim = alive(state)[0] as string;
+    state = apply(state, [{ type: "hunterShoot", actor: hunter, payload: { target: victim } }]);
+    expect(alive(state)).not.toContain(victim);
+    expect(state.variables["deaths"]).toContainEqual({ seat: victim, cause: "shot" });
+  });
+
+  it("does not let a hunter who died at night shoot, and gives night deaths no last words", () => {
+    // The pack kills the hunter on the first night; the day starts with them already gone.
+    const state = start();
+    const hunter = byRole(state, "hunter")[0] as string;
+    let current = toWitch(state, hunter);
+    const witch = byRole(current, "witch")[0] as string;
+    current = apply(current, [{ type: "witchDone", actor: witch }]);
+    expect(current.stepId).toBe("dayDiscuss");
+    expect(alive(current)).not.toContain(hunter);
+    expect(current.variables["lastWordsSeat"]).toBeNull();
+  });
+
+  it("ends the match when the wolves outnumber the good seats (屠城)", () => {
+    const state = start();
+    const wolves = byRole(state, "werewolf");
+    const good = state.participants
+      .filter((seat) => seat.roleId !== "werewolf")
+      .map((seat) => seat.participantId);
+    // Three wolves against three good seats: the vote is the moment the old engine checks.
     const staged: GameState = {
       ...state,
-      participants: survivors,
-      stepId: "hunterShoot",
-      waiting: {
-        kind: "collectInput",
-        stepId: "hunterShoot",
-        participantIds: [hunter],
-        actions: ["hunterShoot", "hunterPass"],
-      },
+      participants: state.participants.map((seat) =>
+        good.slice(3).includes(seat.participantId)
+          ? { ...seat, status: "eliminated" as const }
+          : seat,
+      ),
+      stepId: "dayVote",
+      waiting: waitingForTest([wolves[0] as string]),
       variables: {
         ...state.variables,
-        alive: alive(state).filter((seat) => !wolves.includes(seat)),
-        pending: [],
-        hunters: [hunter],
+        alive: [...wolves, ...good.slice(0, 3)],
+        day: 3,
+        phase: "dayVote",
+        votes: [],
       },
     };
 
-    const finished = apply(staged, [{ type: "hunterPass", actor: hunter }]);
-    expect(finished.status).toBe("completed");
-    expect(finished.waiting).toBeNull();
-    expect(finished.variables["winner"]).toBe("villager");
-    const scores = finished.variables["scores"] as Array<{
-      seat: string;
-      role: string;
-      won: boolean;
-    }>;
-    expect(scores).toHaveLength(10);
-    expect(scores.filter((row) => row.won).every((row) => row.role !== "werewolf")).toBe(true);
-    expect(scores.filter((row) => row.won)).toHaveLength(7);
+    let current = staged;
+    const voters = alive(staged);
+    for (const [index, seat] of voters.entries()) {
+      current = apply(current, [
+        {
+          type: "vote",
+          actor: seat,
+          payload: { target: voters[(index + 1) % voters.length] as string },
+        },
+      ]);
+    }
+
+    expect(current.status).toBe("completed");
+    expect(current.variables["winner"]).toBe("werewolf");
+    const scores = current.variables["scores"] as Array<{ role: string; won: boolean }>;
+    expect(scores.filter((row) => row.won).every((row) => row.role === "werewolf")).toBe(true);
   });
 });
+
+function waitingForTest(seats: string[]): GameState["waiting"] {
+  return { kind: "collectInput", stepId: "dayVote", participantIds: seats, actions: ["vote"] };
+}

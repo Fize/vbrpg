@@ -28,6 +28,8 @@ export const participantSchema = z.object({
   roleId: idSchema.optional(),
   control: z.enum(["human", "ai"]),
   status: z.enum(["active", "eliminated", "disconnected", "finished"]),
+  /** Seat number in table order, 1-based. Games that run "in seat order" read it. */
+  seat: z.number().int().positive().optional(),
 });
 
 export const waitingSchema = z.object({

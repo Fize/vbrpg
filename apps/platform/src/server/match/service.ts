@@ -723,6 +723,7 @@ export function createMatchService(options: {
               ...(seat.roleId === undefined ? {} : { roleId: seat.roleId }),
               control: seat.control,
               status: "active" as const,
+              seat: seat.seat,
             })),
             ...(variables === undefined ? {} : { variables }),
           }),
