@@ -66,8 +66,17 @@ const WORD_NAMES: Readonly<Record<string, string>> = {
   alive: "在场",
   pack: "你的狼同伴",
   opinions: "狼队的意见",
-  killed: "昨晚被刀的是",
+  knifeTarget: "今晚的刀口",
+  killed: "被狼刀",
+  poisoned: "被毒杀",
+  voted: "被票出",
+  shot: "被开枪带走",
+  summary: "这一天",
+  target: "目标",
+  opinion: "理由",
   potions: "你的药",
+  antidote: "解药",
+  poison: "毒药",
   checks: "你验过的人",
   deaths: "天亮了",
   votes: "选票",
@@ -88,7 +97,6 @@ const WORD_NAMES: Readonly<Record<string, string>> = {
   hunter: "猎人",
   commoner: "村民",
   phase: "阶段",
-  shot: "（开枪）",
 };
 
 type Cause = "killed" | "poisoned" | "voted" | "shot";
@@ -114,7 +122,7 @@ interface Variables {
   alive: string[];
   pack: string[];
   opinions: Opinion[];
-  killed: string | null;
+  knifeTarget: string | null;
   saved: string | null;
   poisoned: string | null;
   checks: Check[];
@@ -406,7 +414,7 @@ function startNight(state: GameState, day: number): TransitionResult {
         phase: "nightWolfOpinion",
         day,
         opinions: [],
-        killed: null,
+        knifeTarget: null,
         saved: null,
         poisoned: null,
         votes: [],
@@ -476,7 +484,7 @@ function afterSeer(state: GameState): TransitionResult {
   if (witches.length === 0) return breakDawn(state);
   const witch = witches[0] as string;
   const actions: string[] = [];
-  if (variables.potions.antidote && variables.killed !== null) actions.push("witchHeal");
+  if (variables.potions.antidote && variables.knifeTarget !== null) actions.push("witchHeal");
   if (variables.potions.poison) actions.push("witchPoison");
   actions.push("witchDone");
   return {
@@ -494,8 +502,8 @@ function afterSeer(state: GameState): TransitionResult {
 function breakDawn(state: GameState): TransitionResult {
   const variables = variablesOf(state);
   const deaths: Death[] = [];
-  if (variables.killed !== null && variables.killed !== variables.saved) {
-    deaths.push({ seat: variables.killed, cause: "killed" });
+  if (variables.knifeTarget !== null && variables.knifeTarget !== variables.saved) {
+    deaths.push({ seat: variables.knifeTarget, cause: "killed" });
   }
   if (variables.poisoned !== null) deaths.push({ seat: variables.poisoned, cause: "poisoned" });
 
@@ -670,7 +678,7 @@ export const werewolf: GameModule = {
       opinions: { role: ROLES.werewolf },
       checks: { role: ROLES.prophet },
       potions: { role: ROLES.witch },
-      killed: { role: ROLES.witch },
+      knifeTarget: { role: ROLES.witch },
     };
   },
 
@@ -700,7 +708,7 @@ export const werewolf: GameModule = {
       alive,
       pack,
       opinions: [],
-      killed: null,
+      knifeTarget: null,
       saved: null,
       poisoned: null,
       checks: [],
@@ -778,7 +786,7 @@ export const werewolf: GameModule = {
           throw new EngineError("NOT_DECIDER", "Only the wolf who decides may name the victim");
         }
         const target = requireGoodTarget(state, variables, event.payload);
-        return afterKill({ ...state, variables: { ...state.variables, killed: target } });
+        return afterKill({ ...state, variables: { ...state.variables, knifeTarget: target } });
       }
 
       case "prophetCheck": {
@@ -802,14 +810,14 @@ export const werewolf: GameModule = {
           throw new EngineError("NOT_YOUR_TURN", "Only the witch uses the potions");
         }
         if (!variables.potions.antidote) throw new EngineError("NO_POTION", "The antidote is gone");
-        if (variables.killed === null)
+        if (variables.knifeTarget === null)
           throw new EngineError("NOBODY_KILLED", "Nobody was killed tonight");
         // The antidote may save the witch herself: the old rules allow it.
         return afterSeer({
           ...state,
           variables: {
             ...state.variables,
-            saved: variables.killed,
+            saved: variables.knifeTarget,
             potions: { ...variables.potions, antidote: false },
           },
         });

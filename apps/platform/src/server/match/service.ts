@@ -150,17 +150,6 @@ export interface RecordTurnInput {
   action?: { type: string; payload: Record<string, unknown> };
 }
 
-/** A model turn that ended without an action; the row explains why, the game decides what follows. */
-export interface RecordFailureInput {
-  instanceId: string;
-  participantId: string;
-  turnKey: string;
-  code: string;
-  message: string;
-  /** The last thing the platform told the seat before giving up — the reason diagnosis needs. */
-  lastFeedback?: string;
-}
-
 export type RecordTurnResult =
   | { accepted: true; summary: MatchSummary }
   | { accepted: false; code: string; message: string; summary: MatchSummary };
@@ -189,7 +178,6 @@ export interface MatchService {
    */
   recordTurn(input: RecordTurnInput): Promise<RecordTurnResult>;
   /** Records a turn that produced no action: one `aiFailed` row for the game to react to. */
-  recordFailure(input: RecordFailureInput): Promise<MatchSummary>;
   /**
    * The clock behind every turn: asks the table whether an AI may take over a seat that stopped
    * acting, closes matches whose question went unanswered or was refused, and closes matches that
@@ -211,6 +199,8 @@ export interface MatchService {
     turnKey: string;
     message: string;
     attempts: number;
+    /** The failure's own code when it is known; `MODEL_UNAVAILABLE` covers a silent provider. */
+    code?: string;
   }): Promise<MatchSummary>;
   submit(input: {
     actor: MatchActor;
@@ -970,46 +960,6 @@ export function createMatchService(options: {
       });
     },
 
-    async recordFailure(input) {
-      return writeTransaction(input.instanceId, async (transaction) => {
-        const instance = await lockGameInstance(transaction, input.instanceId);
-        if (!instance) throw new AppError(404, "MATCH_NOT_FOUND", "No such match");
-        const game = requireGame(instance.game_id);
-        const key = `${input.turnKey}:failed`;
-        const already = await findEventByIdempotencyKey(transaction, input.instanceId, key);
-        if (already) return summarize(instance);
-
-        // The game may react (skip the seat, replace it, end the match); the platform does not.
-        const applied = await applyEvent(transaction, {
-          game,
-          instanceId: input.instanceId,
-          state: { ...stateOf(instance), sequence: instance.current_sequence },
-          event: {
-            eventId: randomUUID(),
-            instanceId: input.instanceId,
-            sequence: instance.current_sequence + 1,
-            type: platformEventTypes.aiFailed,
-            participantId: input.participantId,
-            actorUserId: null,
-            stepId: stateOf(instance).stepId,
-            occurredAtMs: Date.now(),
-            idempotencyKey: key,
-            payload: {
-              code: input.code,
-              message: input.message,
-              ...(input.lastFeedback === undefined ? {} : { lastFeedback: input.lastFeedback }),
-            },
-            usage: null,
-          },
-        });
-        return {
-          ...summarize(instance),
-          status: applied.state.status,
-          sequence: applied.lastSequence,
-        };
-      });
-    },
-
     async sweepTurns({ turnTimeoutMs, responseMs, viewerFreshnessMs, limit }) {
       const now = new Date();
       const batch = limit ?? 20;
@@ -1145,7 +1095,7 @@ export function createMatchService(options: {
             occurredAtMs: Date.now(),
             idempotencyKey: `${input.turnKey}:unavailable:${randomUUID()}`,
             payload: {
-              code: "MODEL_UNAVAILABLE",
+              code: input.code ?? "MODEL_UNAVAILABLE",
               message: input.message,
               attempts: input.attempts,
             },
@@ -1193,11 +1143,14 @@ export function createMatchService(options: {
         if (seat.actor_user_id !== actor.userId) {
           throw new AppError(403, "NOT_YOUR_SEAT", "That seat belongs to another account");
         }
-        if (seat.status !== "active") {
-          throw new AppError(409, "SEAT_INACTIVE", "That seat is no longer active");
-        }
 
         const current = stateOf(instance);
+        // A seat the game is waiting on may still act after it left the round: last words and a
+        // hunter's shot both belong to a seat that is already out.
+        const awaited = (current.waiting?.participantIds ?? []).includes(seat.id);
+        if (seat.status !== "active" && !awaited) {
+          throw new AppError(409, "SEAT_INACTIVE", "That seat is no longer active");
+        }
         // A repeated key returns the state as it is now, not as it was: the caller asked again.
         const replay = await findEventByIdempotencyKey(transaction, instanceId, idempotencyKey);
         if (replay) {
@@ -1286,9 +1239,10 @@ export function createMatchService(options: {
       const mySeat = seats.find(
         (seat) => seat.actor_user_id === actor.userId && seat.control === "human",
       );
-      const mayAnswer =
-        mySeat !== undefined &&
-        (askedAll || ((waiting?.participantIds ?? []) as string[]).includes(mySeat.id));
+      const seesTurn =
+        askedAll ||
+        (mySeat !== undefined && ((waiting?.participantIds ?? []) as string[]).includes(mySeat.id));
+      const mayAnswer = mySeat !== undefined && seesTurn;
       return {
         summary: summarize(
           instance,
@@ -1322,7 +1276,9 @@ export function createMatchService(options: {
           ...(action.audience ? { audience: action.audience } : {}),
         })),
         takeover:
-          openQuestion === undefined
+          // Asking "is 3号 still there?" names a seat, so the question follows the same rule as the
+          // turn itself: a hidden turn's question is only shown to those who may see that turn.
+          openQuestion === undefined || (!seesTurn && openQuestion.audience !== "spectators")
             ? null
             : {
                 requestId: openQuestion.id,

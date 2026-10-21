@@ -291,6 +291,37 @@ const asked: MatchDetail = {
   },
 };
 
+/** A werewolf night as an ordinary seat reads it: the step is public, the name of who acts is not. */
+const werewolfNight: MatchDetail = {
+  ...detail,
+  summary: {
+    ...detail.summary,
+    gameId: "werewolf",
+    gameVersion: "1.0.0",
+    stepId: "nightWolfOpinion",
+    sequence: 6,
+  },
+  game: {
+    title: "狼人杀",
+    steps: { nightWolfOpinion: "狼人商量", dayDiscuss: "白天的发言" },
+    words: { role: "身份", villager: "平民" },
+  },
+  waiting: { kind: "collectInput", stepId: "nightWolfOpinion", participantIds: [], actions: [] },
+  view: {
+    ...detail.view,
+    gameVersionId: "werewolf@1.0.0",
+    sequence: 6,
+    roleId: "villager",
+    publicState: { phase: "nightWolfOpinion", day: 1 },
+    privateState: {},
+    availableActions: [],
+  },
+  briefing: null,
+  record: [],
+  actions: [],
+  takeover: null,
+};
+
 let current: MatchDetail = detail;
 
 const MatchView = (await import("./MatchView.vue")).default;
@@ -517,5 +548,26 @@ describe("match room", () => {
     expect(wrapper.find("[data-testid='match-log']").text()).toContain("这轮不说");
     expect(wrapper.find(".bubble").text()).toContain("我这东西冬天常见");
     expect(wrapper.text()).not.toContain("（无内容）");
+  });
+
+  /**
+   * A werewolf night as an ordinary seat reads it: the step is public, nobody is named, and the
+   * dealt identity arrives with its own art, which only this seat ever receives.
+   */
+  it("shows a dealt role with its portrait, and names nobody on a hidden turn", async () => {
+    current = werewolfNight;
+    const wrapper = await render();
+
+    const role = wrapper.find("[data-testid='my-role']");
+    expect(role.text()).toContain("我的身份");
+    expect(role.text()).toContain("平民");
+    expect(role.find("img.role-art").attributes("src")).toBeTruthy();
+    // The role is the card, not a labelled line in the private table next to it.
+    expect(role.text()).not.toContain("：");
+    expect(wrapper.text()).not.toContain("身份：平民");
+
+    // Nobody is named: the step name is public, who is being asked at night is not.
+    expect(wrapper.text()).not.toContain("等 s1");
+    expect(wrapper.text()).toContain("这一步不需要你出手");
   });
 });

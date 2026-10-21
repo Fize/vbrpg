@@ -14,6 +14,7 @@ import {
   wordText,
 } from "../services/match-labels";
 import { sessionState } from "../stores/session";
+import { portraitFor, werewolfBackdrop } from "../assets/werewolf";
 import ActionDock from "../components/match/ActionDock.vue";
 import MatchLog from "../components/match/MatchLog.vue";
 import PhaseCard from "../components/match/PhaseCard.vue";
@@ -50,6 +51,14 @@ const available = computed(() =>
 );
 const waitingParticipantIds = computed(() => detail.value?.waiting?.participantIds ?? []);
 const waitingSeats = computed(() => waitingParticipantIds.value.map((id) => seatName(id)));
+/** A hidden turn reaches a seat as a step name with nobody named: it is not this seat's step. */
+const waitingText = computed(() =>
+  waitingSeats.value.length > 0
+    ? `等 ${waitingSeats.value.join("、")}`
+    : detail.value?.waiting?.stepId
+      ? "这一步不需要你出手"
+      : "不在等待输入",
+);
 const publicEntries = computed(
   () => Object.entries(detail.value?.view.publicState ?? {}) as Array<[string, unknown]>,
 );
@@ -58,6 +67,23 @@ const privateEntries = computed(() =>
     key: privateKey(key),
     value,
   })),
+);
+/**
+ * A game that deals identities puts this seat's role in its private state. The role is drawn as a
+ * card with its own art, and the art follows the role: only the seat holding it ever sees either.
+ */
+const myRole = computed(() => detail.value?.view.roleId ?? null);
+const myRoleLabel = computed(() =>
+  myRole.value === null ? "" : wordText(myRole.value, detail.value?.game.words ?? {}, seatName),
+);
+const myPortrait = computed(() => {
+  const seatNumber = Number((mySeat.value?.key ?? "").replace(/\D/g, ""));
+  return myRole.value === null
+    ? null
+    : portraitFor(myRole.value, Number.isNaN(seatNumber) ? 1 : seatNumber);
+});
+const tableArt = computed(() =>
+  detail.value?.summary.gameId === "werewolf" ? werewolfBackdrop : null,
 );
 /**
  * A seat holding exactly one secret is holding its identity for the match — the word it has to
@@ -322,6 +348,14 @@ async function submit(payload: {
           :actions="detail.actions"
         />
 
+        <section v-if="myRole" class="panel role-card" data-testid="my-role">
+          <img v-if="myPortrait" class="role-art" :src="myPortrait" :alt="myRoleLabel" />
+          <div class="role-body">
+            <span class="panel-title">我的身份</span>
+            <p class="role-name">{{ myRoleLabel }}</p>
+          </div>
+        </section>
+
         <section v-if="primarySecret" class="panel secret" data-testid="my-secret">
           <header class="panel-head">
             <span class="panel-title">{{ primarySecret.key }}</span>
@@ -395,7 +429,11 @@ async function submit(payload: {
         />
       </aside>
 
-      <main class="column col-center">
+      <main
+        class="column col-center"
+        :class="{ 'has-art': tableArt !== null }"
+        :style="tableArt ? { backgroundImage: `url(${tableArt})` } : undefined"
+      >
         <SeatRing
           :seats="detail.seats"
           :my-seat-key="mySeat?.key ?? null"
@@ -410,9 +448,7 @@ async function submit(payload: {
               <strong>{{ aliveCount }}</strong>
               <em>席在场</em>
             </span>
-            <span class="center-waiting">
-              {{ waitingSeats.length === 0 ? "不在等待输入" : `等 ${waitingSeats.join("、")}` }}
-            </span>
+            <span class="center-waiting">{{ waitingText }}</span>
           </template>
         </SeatRing>
       </main>
@@ -480,6 +516,12 @@ async function submit(payload: {
   padding: var(--space-md) 0;
 }
 
+.col-center.has-art {
+  background-position: center;
+  background-size: cover;
+  border-radius: var(--radius-md);
+}
+
 .col-right {
   min-height: 0;
   max-height: calc(100vh - var(--header-height) - 120px);
@@ -528,6 +570,35 @@ async function submit(payload: {
   font-size: var(--text-2xl);
   font-weight: 600;
   line-height: var(--leading-tight);
+  color: var(--fg);
+}
+
+/* The dealt identity: art plus its name, never next to anything the table can read. */
+.role-card {
+  flex-direction: row;
+  align-items: center;
+  gap: var(--space-sm);
+  background: var(--surface-raised);
+  border-color: var(--border-accent);
+}
+
+.role-art {
+  width: 72px;
+  height: 72px;
+  object-fit: cover;
+  border-radius: var(--radius-sm);
+}
+
+.role-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3xs);
+}
+
+.role-name {
+  margin: 0;
+  font-size: var(--text-xl);
+  font-weight: 600;
   color: var(--fg);
 }
 

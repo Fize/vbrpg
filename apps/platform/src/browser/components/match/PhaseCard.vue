@@ -74,10 +74,11 @@ const allowedText = computed(() =>
 
 const stepText = computed(() => stepLabel(props.game, props.waitingStepId ?? props.summary.stepId));
 
-/** Who the platform is waiting for, in seat names. */
-const waitingText = computed(() =>
-  props.waitingSeats.length === 0 ? "不在等待输入" : props.waitingSeats.join("、"),
-);
+/** Who the platform is waiting for, in seat names. A hidden turn names nobody to those outside it. */
+const waitingText = computed(() => {
+  if (props.waitingSeats.length > 0) return props.waitingSeats.join("、");
+  return props.waitingStepId === null ? "不在等待输入" : "这一步不需要你出手";
+});
 </script>
 
 <template>

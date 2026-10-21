@@ -156,6 +156,8 @@ export const playerViewSchema = z.object({
   gameVersionId: idSchema,
   sequence: z.number().int().nonnegative(),
   status: gameStateSchema.shape.status,
+  /** The role this seat was dealt. A seat's own identity; a watcher is dealt none. */
+  roleId: idSchema.optional(),
   publicState: z.record(jsonValueSchema),
   privateState: z.record(jsonValueSchema),
   availableActions: z.array(

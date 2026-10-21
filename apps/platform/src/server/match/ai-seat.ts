@@ -25,7 +25,7 @@ import type { MatchService } from "./service.js";
 import { readPersona } from "./persona.js";
 
 /** A reasoning model spends a few hundred tokens thinking before it acts; leave room for both. */
-const DEFAULT_MAX_TOKENS = 2048;
+const DEFAULT_MAX_TOKENS = 4096;
 const DEFAULT_MAX_CALLS_PER_TURN = 3;
 /**
  * A provider that is briefly unreachable is worth waiting for; one that never comes back is not.
@@ -105,12 +105,13 @@ export function createAiSeatRunner(deps: {
   }): Promise<"acted" | "failed" | "skipped"> {
     const seats = await listGameParticipants(db, target.instanceId);
     const seat = seats.find((candidate) => candidate.id === target.participantId);
-    if (!seat || seat.control !== "ai" || seat.status !== "active") return "skipped";
+    if (!seat || seat.control !== "ai") return "skipped";
 
     const instance = await getGameInstance(db, target.instanceId);
     if (!instance) return "skipped";
     const state = instance.state_json as GameState;
-    // Somebody may have advanced the match since the scan; the waiting point is the truth.
+    // Somebody may have advanced the match since the scan; the waiting point is the truth. It is
+    // also the only check needed: a seat the game asks for may answer even after leaving the round.
     if (!(state.waiting?.participantIds ?? []).includes(seat.id)) return "skipped";
 
     const game = registry.get(instance.game_id);
@@ -233,13 +234,15 @@ export function createAiSeatRunner(deps: {
           call,
         });
         if (result.finishReason === "length") {
-          await service.recordFailure({
+          // The model spent its whole budget thinking and never acted. Asking again would spend
+          // the same budget for the same answer, so the match stops where it is.
+          await service.pauseForModelFailure({
             instanceId: target.instanceId,
             participantId: seat.id,
             turnKey,
             code: "TOKEN_BUDGET_EXHAUSTED",
             message: "The model ran out of tokens while thinking and never acted",
-            ...(lastFeedback === undefined ? {} : { lastFeedback }),
+            attempts: modelAttempts,
           });
           return "failed";
         }
@@ -307,13 +310,14 @@ export function createAiSeatRunner(deps: {
       ];
     }
 
-    await service.recordFailure({
+    // Every allowed call was spent without an accepted action: asking again would repeat it.
+    await service.pauseForModelFailure({
       instanceId: target.instanceId,
       participantId: seat.id,
       turnKey,
       code: "ITERATION_LIMIT",
       message: `The seat did not produce an accepted action in ${maxCallsPerTurn} calls`,
-      ...(lastFeedback === undefined ? {} : { lastFeedback }),
+      attempts: modelAttempts,
     });
     return "failed";
   }

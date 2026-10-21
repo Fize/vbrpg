@@ -100,6 +100,7 @@ export function projectPlayerView(
     gameVersionId: state.gameVersionId,
     sequence: state.sequence,
     status: state.status,
+    ...(viewerRole === undefined ? {} : { roleId: viewerRole }),
     publicState,
     privateState,
     availableActions: projectAvailableActions(state, viewer),

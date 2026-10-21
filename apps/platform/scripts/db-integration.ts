@@ -12,6 +12,7 @@ import { createAiSeatRunner } from "../src/server/match/ai-seat.js";
 import { openCredential, parseCredentialKey, sealCredential } from "../src/server/runtime/secret-box.js";
 import { rotateProviderCredentials } from "../src/server/credential-rotation.js";
 import type { ModelCallOutput } from "../src/server/llm/client.js";
+import type { GameState } from "../src/shared/index.js";
 import {
   bootstrapPlatformAdmin,
   closeDb,
@@ -65,6 +66,7 @@ let clockMovedMatchId: string | null = null;
 let liveMatchId: string | null = null;
 let liveRoomId: string | null = null;
 let contendedMatchId: string | null = null;
+let werewolfMatchId: string | null = null;
 let roomIdValue: string | null = null;
 
 try {
@@ -649,7 +651,8 @@ try {
   assert.equal(aiRows.record[1]?.usage?.totalTokens, 620);
   assert.equal(aiRows.record[1]?.participantId, aiRows.record[2]?.participantId);
 
-  // 2) A turn that never produces an action is a failure the game can see.
+  // 2) A turn that spends its whole budget thinking and never acts: the match stops rather than
+  // pays for the same answer again.
   const silent = scriptedClient([answer({ finishReason: "length" })]);
   const aiFailure = await runnerWith(silent.client).runOnce({ limit: 1 });
   assert.equal(aiFailure.failures, 1);
@@ -657,6 +660,8 @@ try {
   const failure = afterFailure.record.at(-1);
   assert.equal(failure?.type, "aiFailed");
   assert.equal(failure?.payload["code"], "TOKEN_BUDGET_EXHAUSTED");
+  assert.equal(afterFailure.summary.status, "paused", "the table stops where it stands");
+  await setInstanceStatus(db, aiMatchId, "waiting");
 
   // 3) A provider that never answers: five attempts, then the match is paused where it stands.
   const broken = { calls: 0 };
@@ -1260,7 +1265,8 @@ try {
 
   assert.deepEqual(
     matchService.listGames().map((game) => game.gameId),
-    ["undercover"],
+    ["undercover", "werewolf"],
+    "the platform ships both games",
   );
   // Every match is visible to every signed-in account; the seat tag is what differs.
   const listed = await matchService.list({ actor: seatHolder });
@@ -1550,6 +1556,99 @@ try {
   session.socket.close();
   await liveApp.close();
 
+  // ─── M10-05: a werewolf night names nobody outside it, and neither does its question ──────────
+  const wolf = await matchService.create({
+    actor,
+    request: {
+      gameId: "werewolf",
+      seats: [
+        { key: "s1", control: "human" },
+        ...Array.from({ length: 9 }, (_unused, index) => ({
+          key: `s${index + 2}`,
+          control: "ai" as const,
+        })),
+      ],
+    },
+  });
+  werewolfMatchId = wolf.instanceId;
+  const wolfRow = await getGameInstance(db, wolf.instanceId);
+  assert.ok(wolfRow);
+  const wolfState = wolfRow.state_json as GameState;
+  const goodSeat = wolfState.participants.find(
+    (seat) => seat.roleId === "villager" || seat.roleId === "hunter",
+  );
+  const askedWolfId = wolfState.waiting?.participantIds[0];
+  assert.ok(goodSeat, "the dealt table holds a good seat");
+  assert.ok(askedWolfId, "the first night asks a wolf for its opinion");
+
+  // Two humans at the table: the wolf being asked, and an ordinary good seat next to it.
+  await db
+    .updateTable("game_participants")
+    .set({ control: "ai", actor_user_id: null })
+    .where("instance_id", "=", wolf.instanceId)
+    .where("control", "=", "human")
+    .execute();
+  await db
+    .updateTable("game_participants")
+    .set({ control: "human", actor_user_id: platformUserId })
+    .where("id", "=", askedWolfId)
+    .execute();
+  await db
+    .updateTable("game_participants")
+    .set({ control: "human", actor_user_id: secondUserId })
+    .where("id", "=", goodSeat.participantId)
+    .execute();
+
+  const goodActor = { userId: secondUserId, isAdmin: false };
+  const goodBefore = await matchService.read({ actor: goodActor, instanceId: wolf.instanceId });
+  assert.equal(goodBefore.waiting?.stepId, "nightWolfOpinion", "the step name is public");
+  assert.deepEqual(goodBefore.waiting?.participantIds, [], "a good seat is not told who is asked");
+  assert.deepEqual(goodBefore.waiting?.actions, []);
+  assert.equal(goodBefore.view.availableActions.length, 0, "and has nothing to do at night");
+
+  // What the pack says and does in the night stays inside the pack, on the record as well.
+  const wolfKey = goodBefore.seats.find((seat) => seat.participantId === askedWolfId)?.key ?? "";
+  await matchService.submit({
+    actor,
+    instanceId: wolf.instanceId,
+    idempotencyKey: "wolf-opinion-1",
+    request: {
+      type: "wolfOpinion",
+      participantKey: wolfKey,
+      payload: { target: goodSeat.participantId, opinion: "先刀他" },
+    },
+  });
+  const goodAfter = await matchService.read({ actor: goodActor, instanceId: wolf.instanceId });
+  assert.equal(
+    goodAfter.record.some((row) => row.type === "wolfOpinion"),
+    false,
+    "the night's record never reaches a good seat",
+  );
+  const wolfAfter = await matchService.read({ actor, instanceId: wolf.instanceId });
+  assert.equal(
+    wolfAfter.record.some((row) => row.type === "wolfOpinion"),
+    true,
+    "the pack reads its own opinions",
+  );
+
+  // A late seat at night asks the others for a takeover — that question names the seat, so it may
+  // only reach the seats inside that turn.
+  await db
+    .insertInto("seat_takeover_requests")
+    .values({
+      id: randomUUID(),
+      instance_id: wolf.instanceId,
+      participant_id: askedWolfId,
+      audience: "players",
+      status: "pending",
+      deadline_at: new Date(Date.now() + 60_000),
+    })
+    .execute();
+  const outsider = await matchService.read({ actor: goodActor, instanceId: wolf.instanceId });
+  assert.equal(outsider.takeover, null, "a hidden turn's question does not reach an outsider");
+  const insider = await matchService.read({ actor, instanceId: wolf.instanceId });
+  assert.equal(insider.takeover?.canDecide, true, "the seat inside the turn is the one asked");
+
   console.log("Database integration test passed");
 } finally {
   await db.deleteFrom("provider_models").where("provider_id", "=", providerId).execute();
@@ -1573,6 +1672,7 @@ try {
     ...(clockMatchId === null ? [] : [clockMatchId]),
     ...(clockMovedMatchId === null ? [] : [clockMovedMatchId]),
     ...(contendedMatchId === null ? [] : [contendedMatchId]),
+    ...(werewolfMatchId === null ? [] : [werewolfMatchId]),
   ];
   await db.deleteFrom("game_instances").where("id", "in", instanceIds).execute();
   if (liveRoomId !== null) {

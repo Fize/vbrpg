@@ -98,6 +98,16 @@ describe("player view projection", () => {
     assert.deepEqual(view.availableActions, []);
     assert.equal(view.instanceId, "instance-1");
     assert.equal(view.sequence, 3);
+    assert.equal(view.roleId, undefined, "a watcher was dealt no role");
+  });
+
+  it("deals a seat its own role, whatever the visibility map says", () => {
+    const view = projectPlayerView(visibility(), state(), {
+      kind: "participant",
+      participantId: "p2",
+    });
+
+    assert.equal(view.roleId, "villager");
   });
 
   it("rejects a viewer that is not part of the instance", () => {

@@ -48,11 +48,7 @@ const joinError = ref<string | null>(null);
 
 const createOpen = ref(false);
 const createGame = ref("");
-const createSeats = ref<SeatDraft[]>([
-  { control: "human" },
-  { control: "human" },
-  { control: "ai" },
-]);
+const createSeats = ref<SeatDraft[]>([]);
 const createValues = ref<Record<string, string>>({});
 
 const selectedGame = computed(() => games.value.find((game) => game.gameId === createGame.value));
@@ -161,9 +157,19 @@ async function joinWithCode(): Promise<void> {
 
 function openCreate(gameId: string): void {
   createGame.value = gameId;
+  createSeats.value = seatDraftFor(gameId);
   createError.value = null;
   createRequestId.value = null;
   createOpen.value = true;
+}
+
+/** A table opens at the fewest seats its game allows, one human chair and the rest for AI. */
+function seatDraftFor(gameId: string): SeatDraft[] {
+  const bounds = games.value.find((game) => game.gameId === gameId)?.seats ?? { min: 1, max: 24 };
+  const count = Math.min(Math.max(bounds.min, 1), bounds.max);
+  return Array.from({ length: count }, (_, index) => ({
+    control: index === 0 ? "human" : "ai",
+  }));
 }
 
 function addSeat(): void {
@@ -429,6 +435,7 @@ async function submitCreate(): Promise<void> {
               </span>
               <span v-else class="seat-note muted">开局时才生成，现在是占位</span>
               <el-button
+                v-if="seatBounds.max > seatBounds.min"
                 text
                 type="danger"
                 :disabled="createSeats.length <= 1"
@@ -437,7 +444,9 @@ async function submitCreate(): Promise<void> {
                 移除
               </el-button>
             </div>
-            <el-button text :icon="Plus" @click="addSeat">增加席位</el-button>
+            <el-button v-if="seatBounds.max > seatBounds.min" text :icon="Plus" @click="addSeat">
+              增加席位
+            </el-button>
           </div>
         </el-form-item>
 

@@ -247,6 +247,7 @@ export async function releaseAiTurn(
 /**
  * Matches where a waiting point still expects an AI seat. The pending list lives in the state, so
  * the filter is a jsonb containment check rather than a scan followed by a filter in JavaScript.
+ * A seat that has left the round is still offered: the game may be waiting on it for last words.
  */
 export async function findReadyAiSeats(
   db: DbExecutor,
@@ -256,7 +257,7 @@ export async function findReadyAiSeats(
     select i.id as instance_id, p.id as participant_id
     from game_instances i
     join game_participants p
-      on p.instance_id = i.id and p.control = 'ai' and p.status = 'active'
+      on p.instance_id = i.id and p.control = 'ai'
     where i.status in ('running', 'waiting')
       and i.state_json -> 'waiting' -> 'participantIds' ? p.id
     order by i.updated_at asc, p.seat asc
